@@ -1,8 +1,11 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates } from "y-protocols/awareness";
+import * as Y from "yjs";
 import { createContext, createMcpServer } from "../src/mcp/server.js";
 import { editElements } from "../src/mcp/tools/edit-elements.js";
+import { getContext } from "../src/mcp/tools/get-context.js";
 import { listTypes } from "../src/mcp/tools/list-types.js";
 import { openCanvas } from "../src/mcp/tools/open-canvas.js";
 import { readCanvas } from "../src/mcp/tools/read-canvas.js";
@@ -85,7 +88,7 @@ describe("read_canvas", () => {
       size: { w: 390, h: 844 },
       elements: [],
       diagnostics: [],
-      text: "phone\nstyle sketch\n",
+      text: "phone\nstyle clean\n",
     });
   });
 
@@ -98,7 +101,7 @@ describe("read_canvas", () => {
       ops: [add("btn", 20, 20, 120, 44, "Go"), add("t", 20, 100, undefined, undefined, "Hello")],
     });
     const r = readCanvas(ctx, { format: "wf" });
-    expect(r.text).toBe("phone\nstyle sketch\nbtn 20 20 140 64 Go\nt 20 100 Hello\n");
+    expect(r.text).toBe("phone\nstyle clean\nbtn 20 20 140 64 Go\nt 20 100 Hello\n");
     expect(r.elements).toHaveLength(2);
     const [btn, text] = r.elements;
     expect(btn!.id).toMatch(new RegExp(`^${screen}/main/[a-z0-9]{6}$`));
@@ -165,7 +168,7 @@ describe("edit_elements", () => {
     expect(second.rejected).toEqual([]);
     expect(second.base).toBe(2);
     const r = readCanvas(ctx, {});
-    expect(r.text).toBe("phone\nstyle sketch\nbtn 20 140 140 184 C\nbtn 30 20 150 64 Alpha .d\n");
+    expect(r.text).toBe("phone\nstyle clean\nbtn 20 140 140 184 C\nbtn 30 20 150 64 Alpha .d\n");
     expect(r.elements.map((e) => e.id)).toEqual([c, a]);
   });
 
@@ -447,8 +450,241 @@ describe("write_wf (D53)", () => {
   });
 });
 
+/** A human tab as the server sees it: an awareness state applied from another client id. */
+function fakeHuman(
+  ctx: ToolContext,
+  user: { id: string; name: string },
+  state: { screen: string; variant?: string; selection?: string[]; dragging?: string | null },
+): Awareness {
+  const aw = new Awareness(new Y.Doc());
+  aw.setLocalState({
+    user: { ...user, color: "#2563eb", kind: "human" },
+    screen: state.screen,
+    variant: state.variant ?? "main",
+    selection: state.selection ?? [],
+    cursor: null,
+    dragging: state.dragging ?? null,
+  });
+  applyAwarenessUpdate(ctx.host.get("default")!.sync.awareness, encodeAwarenessUpdate(aw, [aw.clientID]), "test");
+  cleanup.push(async () => aw.destroy());
+  return aw;
+}
+
+describe("element edits (spec 6a rule 2)", () => {
+  it("stamps every transaction with seq, author and kind, whatever the origin", async () => {
+    const { ctx, screen } = await open();
+    const doc = ctx.host.get("default")!;
+    const res = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
+    const id = res.newIds[0]!.split("/")[2]!;
+    expect(doc.elementEdit(screen, "main", id)).toEqual({ seq: 1, author: `llm:${ctx.session}`, kind: "add" });
+    expect(doc.elementEdits.get(`${screen}/main/${id}`)).toBeDefined();
+
+    humanEdit(ctx, screen, id, (m) => m.set("x", 30));
+    expect(doc.elementEdit(screen, "main", id)).toEqual({ seq: 2, author: "test", kind: "update" });
+    // a nested change (props) is an update too
+    doc.ydoc.transact(() => (getVariantElements(getVariant(doc.ydoc, screen)!).get(id)!.get("props") as Y.Map<unknown>).set("label", "B"), "human:ana");
+    expect(doc.elementEdit(screen, "main", id)).toEqual({ seq: 3, author: "ana", kind: "update" });
+    doc.ydoc.transact(() => getVariantElements(getVariant(doc.ydoc, screen)!).delete(id), "human:ana");
+    expect(doc.elementEdit(screen, "main", id)).toEqual({ seq: 4, author: "ana", kind: "delete" });
+    // an origin without a name is "human"
+    editElements(ctx, { screen, base: 4, summary: "two", ops: [add("btn", 20, 80, 100, 40, "C")] });
+    const c = listElements(getVariantElements(getVariant(doc.ydoc, screen)!))[0]!.id;
+    doc.ydoc.transact(() => getVariantElements(getVariant(doc.ydoc, screen)!).get(c)!.set("y", 90));
+    expect(doc.elementEdit(screen, "main", c)).toMatchObject({ author: "human", kind: "update" });
+  });
+
+  it("rejects an op on an element a human deleted after base, with current null and who did it", async () => {
+    const { ctx, screen } = await open();
+    const doc = ctx.host.get("default")!;
+    const first = editElements(ctx, { screen, base: 0, summary: "two", ops: [add("btn", 20, 20, 100, 40, "A"), add("btn", 20, 80, 100, 40, "B")] });
+    const [a, b] = first.newIds as [string, string];
+    const read = readCanvas(ctx, {});
+    doc.ydoc.transact(() => getVariantElements(getVariant(doc.ydoc, screen)!).delete(a.split("/")[2]!), "human:ana");
+    const res = editElements(ctx, {
+      screen,
+      base: read.base,
+      summary: "stale",
+      ops: [
+        { op: "update", id: a, set: { x: 5 } },
+        { op: "delete", id: a },
+        { op: "reorder", id: a },
+        { op: "update", id: b, set: { x: 7 } },
+      ],
+    });
+    expect(res.applied.map((x) => x.index)).toEqual([3]);
+    expect(res.rejected).toHaveLength(3);
+    for (const r of res.rejected) expect(r).toMatchObject({ id: a, current: null, editedBy: "ana", seq: read.base + 1 });
+    expect(res.rejected[0]!.reason).toMatch(/deleted by a human/);
+  });
+
+  it("write_wf does not bring back an element a human deleted after base", async () => {
+    const { ctx, screen } = await open();
+    const doc = ctx.host.get("default")!;
+    const first = editElements(ctx, { screen, base: 0, summary: "two", ops: [add("btn", 20, 20, 100, 40, "A"), add("btn", 20, 80, 100, 40, "B")] });
+    const a = first.newIds[0]!;
+    const read = readCanvas(ctx, {});
+    doc.ydoc.transact(() => getVariantElements(getVariant(doc.ydoc, screen)!).delete(a.split("/")[2]!), "human:ana");
+    const stale = read.text!;
+    const res = writeWf(ctx, { screen, base: read.base, summary: "stale", text: stale });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.rejected).toEqual([{ id: a, current: null, editedBy: "ana", seq: read.base + 1, kind: "delete" }]);
+    expect(listElements(getVariantElements(getVariant(doc.ydoc, screen)!))).toHaveLength(1);
+    // after a fresh read the same text is a new element on purpose
+    const fresh = writeWf(ctx, { screen, base: doc.seq, summary: "again", text: stale });
+    expect(fresh.ok).toBe(true);
+  });
+
+  it("get_context defaults the fields of a peer that sent only a user", async () => {
+    const { ctx } = await open();
+    const peer = new Awareness(new Y.Doc());
+    peer.setLocalState({ user: { id: "u-x", name: "X", color: "#000", kind: "human" } });
+    applyAwarenessUpdate(ctx.host.get("default")!.sync.awareness, encodeAwarenessUpdate(peer, [peer.clientID]), "test");
+    const x = getContext(ctx).online.find((u) => u.id === "u-x");
+    expect(x).toMatchObject({ screen: "", variant: "", selection: [], dragging: null });
+  });
+
+  it("rejects with the current element and the editor's id after a human update", async () => {
+    const { ctx, screen } = await open();
+    const first = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
+    const a = first.newIds[0]!;
+    const read = readCanvas(ctx, {});
+    ctx.host.get("default")!.ydoc.transact(() => getVariantElements(getVariant(ctx.host.get("default")!.ydoc, screen)!).get(a.split("/")[2]!)!.set("x", 99), "human:ana");
+    const res = editElements(ctx, { screen, base: read.base, summary: "stale", ops: [{ op: "update", id: a, set: { x: 5 } }] });
+    expect(res.rejected).toHaveLength(1);
+    expect(res.rejected[0]).toMatchObject({ index: 0, op: "update", id: a, editedBy: "ana", seq: read.base + 1, current: { x: 99, type: "btn" } });
+  });
+
+  it("an LLM edit after a human edit does not hide it from an older base", async () => {
+    const { ctx, screen } = await open();
+    const first = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
+    const a = first.newIds[0]!;
+    humanEdit(ctx, screen, a, (m) => m.set("x", 99));
+    editElements(ctx, { screen, base: 2, summary: "mine", ops: [{ op: "update", id: a, set: { y: 50 } }] });
+    const stale = editElements(ctx, { screen, base: first.base, summary: "old", ops: [{ op: "update", id: a, set: { y: 60 } }] });
+    expect(stale.rejected).toHaveLength(1);
+    expect(stale.rejected[0]!.editedBy).toBe("test");
+  });
+
+  it("add with an above_id the human changed is allowed", async () => {
+    const { ctx, screen } = await open();
+    const first = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
+    const a = first.newIds[0]!;
+    humanEdit(ctx, screen, a, (m) => m.set("x", 99));
+    const res = editElements(ctx, { screen, base: first.base, summary: "above", ops: [{ ...add("btn", 20, 80, 100, 40, "B"), above_id: a }] });
+    expect(res.rejected).toEqual([]);
+    expect(res.applied).toHaveLength(1);
+  });
+
+  it("write_wf lists every human-edited element in its rejection", async () => {
+    const { ctx, screen } = await open();
+    writeWf(ctx, { screen, base: 0, summary: "draw", text: "phone\nstyle clean\nbtn 20 20 140 64 Go\nt 20 100 Hello\n" });
+    const read = readCanvas(ctx, {});
+    const [btnId, textId] = read.elements.map((e) => e.id) as [string, string];
+    humanEdit(ctx, screen, btnId, (m) => m.set("x", 24));
+    humanEdit(ctx, screen, textId, (m) => m.set("y", 120));
+    const r = writeWf(ctx, { screen, base: read.base, summary: "stale", text: "phone\nstyle clean\nbtn 21 20 141 84 Go\nt 20 100 Hello there\n" });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.rejected?.map((x) => x.id)).toEqual(expect.arrayContaining([btnId, textId]));
+    expect(r.rejected).toHaveLength(2);
+    for (const x of r.rejected!) expect(x).toMatchObject({ editedBy: "test", current: expect.objectContaining({ type: expect.any(String) }) });
+  });
+});
+
+describe("LLM presence, get_context, read_canvas scope selection", () => {
+  it("sets the LLM awareness state on every tool call, selection = ids added or updated", async () => {
+    const { ctx, screen } = await open();
+    const doc = ctx.host.get("default")!;
+    const state = () => doc.sync.awareness.getLocalState() as Record<string, unknown>;
+    expect(state()).toMatchObject({ user: { id: "llm", name: "Claude", color: "#c2410c", kind: "llm" }, screen, variant: "main", selection: [], cursor: null, dragging: null });
+    const t0 = state().activeAt as number;
+    expect(t0).toBeGreaterThan(0);
+
+    const res = editElements(ctx, { screen, base: 0, summary: "two", ops: [add("btn", 20, 20, 100, 40, "A"), add("btn", 20, 80, 100, 40, "B")] });
+    const ids = res.newIds.map((x) => x.split("/")[2]!);
+    expect(state().selection).toEqual(ids);
+    expect(state().activeAt as number).toBeGreaterThanOrEqual(t0);
+
+    editElements(ctx, { screen, base: res.base, summary: "move", ops: [{ op: "update", id: res.newIds[1]!, set: { x: 30 } }, { op: "delete", id: res.newIds[0]! }] });
+    expect(state().selection).toEqual([ids[1]]);
+    // a read changes screen/variant/activeAt, not the selection
+    readCanvas(ctx, {});
+    expect(state().selection).toEqual([ids[1]]);
+
+    const w = writeWf(ctx, { screen, base: 3, summary: "draw", text: "phone\nstyle clean\nbtn 20 20 140 64 Go\n" });
+    expect(w.ok).toBe(true);
+    if (!w.ok) return;
+    expect(state().selection).toEqual(expect.arrayContaining(w.newIds.map((x) => x.split("/")[2]!)));
+  });
+
+  it("get_context lists humans and the LLM with exposed selections; lastHuman is the one who changed last", async () => {
+    const { ctx, screen } = await open();
+    const res = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
+    const a = res.newIds[0]!;
+    const bare = a.split("/")[2]!;
+    const ana = fakeHuman(ctx, { id: "u-ana", name: "Ana" }, { screen, selection: [bare] });
+    const bob = fakeHuman(ctx, { id: "u-bob", name: "Bob" }, { screen, dragging: bare });
+    let c = getContext(ctx);
+    expect(c).toMatchObject({ doc: "default", base: 1, openComments: 0, lastHuman: { id: "u-bob", name: "Bob" } });
+    const by = Object.fromEntries(c.online.map((u) => [u.id, u]));
+    expect(Object.keys(by).sort()).toEqual(["llm", "u-ana", "u-bob"]);
+    expect(by["u-ana"]).toMatchObject({ name: "Ana", kind: "human", screen, variant: "main", selection: [a], dragging: null });
+    expect(by["u-bob"]).toMatchObject({ selection: [], dragging: a });
+    expect(by.llm).toMatchObject({ kind: "llm", name: "Claude", selection: [a] });
+
+    // Ana changes her state: she is the last human now
+    ana.setLocalStateField("selection", []);
+    applyAwarenessUpdate(ctx.host.get("default")!.sync.awareness, encodeAwarenessUpdate(ana, [ana.clientID]), "test");
+    c = getContext(ctx);
+    expect(c.lastHuman).toEqual({ id: "u-ana", name: "Ana" });
+    // Bob only moves his cursor: Ana stays the last human
+    bob.setLocalStateField("cursor", { x: 5, y: 5 });
+    applyAwarenessUpdate(ctx.host.get("default")!.sync.awareness, encodeAwarenessUpdate(bob, [bob.clientID]), "test");
+    expect(getContext(ctx).lastHuman).toEqual({ id: "u-ana", name: "Ana" });
+    // a human who leaves is gone
+    removeAwarenessStates(ctx.host.get("default")!.sync.awareness, [ana.clientID], "test");
+    expect(getContext(ctx).lastHuman).toEqual({ id: "u-bob", name: "Bob" });
+    removeAwarenessStates(ctx.host.get("default")!.sync.awareness, [bob.clientID], "test");
+    const alone = getContext(ctx);
+    expect(alone.lastHuman).toBeNull();
+    expect(alone.online.map((u) => u.id)).toEqual(["llm"]);
+  });
+
+  it("read_canvas scope selection returns only the most recent human's selected elements", async () => {
+    const { ctx, screen } = await open();
+    const res = editElements(ctx, { screen, base: 0, summary: "three", ops: [add("btn", 20, 20, 100, 40, "A"), add("btn", 20, 80, 100, 40, "B"), add("t", 20, 140, undefined, undefined, "C")] });
+    const [a, b] = res.newIds as [string, string, string];
+    // nobody online: empty list, text is still the whole screen
+    const none = readCanvas(ctx, { scope: "selection" });
+    expect(none.elements).toEqual([]);
+    expect(none.text).toContain("btn 20 20 120 60 A");
+
+    fakeHuman(ctx, { id: "u-ana", name: "Ana" }, { screen, selection: [a.split("/")[2]!, b.split("/")[2]!] });
+    const sel = readCanvas(ctx, { scope: "selection", format: "wf" });
+    expect(sel.elements.map((e) => e.id)).toEqual([a, b]);
+    expect(sel.screen).toBe(screen);
+    expect(sel.text).toContain("t 20 140 C");
+    expect(readCanvas(ctx, { scope: "selection", format: "elements" }).text).toBeUndefined();
+    // a human with an empty selection: empty list
+    const bob = fakeHuman(ctx, { id: "u-bob", name: "Bob" }, { screen, selection: [] });
+    expect(readCanvas(ctx, { scope: "selection" }).elements).toEqual([]);
+    removeAwarenessStates(ctx.host.get("default")!.sync.awareness, [bob.clientID], "test");
+    // default scope is unchanged
+    expect(readCanvas(ctx, {}).elements).toHaveLength(3);
+  });
+
+  it("open_canvas returns lanUrls", async () => {
+    const ctx = createContext({ port: 0, bindHost: "127.0.0.1" });
+    cleanup.push(() => ctx.host.close());
+    const r = await openCanvas(ctx, {});
+    expect(r.lanUrls).toEqual([]);
+    expect(r.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/\?doc=default&token=[\w-]+$/);
+  });
+});
+
 describe("over MCP (in-memory transport)", () => {
-  it("lists the five tools and returns small JSON text", async () => {
+  it("lists the six tools and returns small JSON text", async () => {
     const ctx = createContext({ port: 0 });
     cleanup.push(() => ctx.host.close());
     const server = createMcpServer(ctx);
@@ -460,7 +696,7 @@ describe("over MCP (in-memory transport)", () => {
     });
 
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(tools).toEqual(["edit_elements", "list_element_types", "open_canvas", "read_canvas", "write_wf"]);
+    expect(tools).toEqual(["edit_elements", "get_context", "list_element_types", "open_canvas", "read_canvas", "write_wf"]);
 
     const call = async (name: string, args: Record<string, unknown>) => {
       const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ type: string; text: string }>; isError?: boolean };

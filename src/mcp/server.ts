@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { DocHost, type DocHostOptions } from "../server/host.js";
 import type { ToolContext } from "./context.js";
 import { editElements, editElementsDescription, editElementsShape } from "./tools/edit-elements.js";
+import { getContext, getContextDescription, getContextShape } from "./tools/get-context.js";
 import { listElementTypesDescription, listElementTypesShape, listTypes } from "./tools/list-types.js";
 import { openCanvas, openCanvasDescription, openCanvasShape } from "./tools/open-canvas.js";
 import { readCanvas, readCanvasDescription, readCanvasShape } from "./tools/read-canvas.js";
@@ -24,7 +25,7 @@ export function createContext(opts: DocHostOptions = {}): ToolContext {
   return { host: new DocHost(opts), session: randomBytes(3).toString("hex") };
 }
 
-/** The MCP server with all M1 tools, bound to `ctx`. */
+/** The MCP server with all tools (M1 + get_context), bound to `ctx`. */
 export function createMcpServer(ctx: ToolContext): McpServer {
   const server = new McpServer({ name: "cw", version: "0.1.0" });
   server.registerTool(
@@ -43,6 +44,11 @@ export function createMcpServer(ctx: ToolContext): McpServer {
     (args) => wrap(() => readCanvas(ctx, args)),
   );
   server.registerTool(
+    "get_context",
+    { description: getContextDescription, inputSchema: getContextShape },
+    () => wrap(() => getContext(ctx)),
+  );
+  server.registerTool(
     "edit_elements",
     { description: editElementsDescription, inputSchema: editElementsShape },
     (args) => wrap(() => editElements(ctx, args)),
@@ -58,6 +64,7 @@ export function createMcpServer(ctx: ToolContext): McpServer {
 /** `cw mcp`: MCP over stdio. Only MCP frames on stdout; logs go to stderr. */
 export async function runStdio(opts: DocHostOptions = {}): Promise<void> {
   const ctx = createContext(opts);
+  ctx.log = (line) => void process.stderr.write(`${line}\n`);
   const server = createMcpServer(ctx);
   let closing = false;
   const shutdown = async (): Promise<void> => {

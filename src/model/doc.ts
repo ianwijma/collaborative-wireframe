@@ -71,6 +71,7 @@ export function newElementId(doc: Y.Doc): string {
   return newId(allIds(doc));
 }
 
+/** D66: without `opts.canvas` the screen is a phone in the `clean` style. */
 export function addScreen(
   doc: Y.Doc,
   opts: AddScreenOptions = {},
@@ -96,7 +97,7 @@ export function addScreen(
     variant.set("createdAt", Date.now());
     const canvas = new Y.Map<unknown>();
     variant.set("canvas", canvas);
-    writeCanvas(canvas, opts.canvas ?? { preset: "phone", style: "sketch" });
+    writeCanvas(canvas, opts.canvas ?? { preset: "phone", style: "clean" });
     variant.set("elements", new Y.Map<YElement>());
   });
   return { screenId, variantId };

@@ -20,12 +20,14 @@ import type { Element, ElementProps } from "../../model/types.js";
 import {
   exposeId,
   exposedDiagnostics,
-  humanEditedSince,
+  humanEditsSince,
   localId,
   originOf,
   requireDoc,
   resolveTarget,
   snapshot,
+  touchLlm,
+  type HumanEdit,
   type Target,
   type ToolContext,
 } from "../context.js";
@@ -77,6 +79,16 @@ export const editElementsShape = {
 };
 
 class OpError extends Error {}
+
+/** D11 / §6a rule 2: a human changed or deleted the element after `base`. */
+class OpConflict extends OpError {
+  constructor(
+    message: string,
+    readonly edit: HumanEdit,
+  ) {
+    super(message);
+  }
+}
 
 function normalizeFlags(flags: readonly string[]): string[] {
   return flags.map((raw) => {
@@ -155,14 +167,16 @@ function localRef(t: Target, ref: string): string {
 /** The element of an op that changes or removes it: rejected when a human changed it after `base` (D11). */
 function mustGet(t: Target, map: YElements, ref: string, base: number): { id: string; m: YElement } {
   const id = localRef(t, ref);
-  const m = map.get(id);
-  if (!m) throw new OpError(`unknown element "${ref}"`);
-  const edited = humanEditedSince(t, [id], base);
-  if (edited.length > 0) {
-    throw new OpError(
-      `${edited[0]} was changed by a human after your last read (base ${base}); call read_canvas again and work from the current version`,
+  const [edit] = humanEditsSince(t, [id], base);
+  if (edit) {
+    const what = edit.current === null ? "deleted" : "changed";
+    throw new OpConflict(
+      `${edit.id} was ${what} by a human after your last read (base ${base}); call read_canvas again and work from the current version`,
+      edit,
     );
   }
+  const m = map.get(id);
+  if (!m) throw new OpError(`unknown element "${ref}"`);
   return { id, m };
 }
 
@@ -286,7 +300,16 @@ function applyReorder(t: Target, map: YElements, op: z.infer<typeof reorderOp>, 
 
 export interface EditResult {
   applied: Array<{ index: number; op: string; id: string }>;
-  rejected: Array<{ index: number; op: string; reason: string }>;
+  /** a conflict with a human edit also has `id`, `current` (null: deleted), `editedBy` (user id) and `seq` */
+  rejected: Array<{
+    index: number;
+    op: string;
+    reason: string;
+    id?: string;
+    current?: Element | null;
+    editedBy?: string;
+    seq?: number;
+  }>;
   newIds: string[];
   /** seq after this edit; pass it as `base` next time */
   base: number;
@@ -306,6 +329,8 @@ export function editElements(
   const applied: EditResult["applied"] = [];
   const rejected: EditResult["rejected"] = [];
   const newIds: string[] = [];
+  /** plain ids added or updated: the LLM's awareness selection */
+  const touched = new Set<string>();
 
   doc.ydoc.transact(() => {
     args.ops.forEach((op, index) => {
@@ -314,8 +339,11 @@ export function editElements(
         if (op.op === "add") {
           id = applyAdd(ctx, t, map, op, taken, size);
           newIds.push(exposeId(t, id));
-        } else if (op.op === "update") id = applyUpdate(t, map, op, args.base);
-        else if (op.op === "reorder") id = applyReorder(t, map, op, args.base);
+          touched.add(id);
+        } else if (op.op === "update") {
+          id = applyUpdate(t, map, op, args.base);
+          touched.add(id);
+        } else if (op.op === "reorder") id = applyReorder(t, map, op, args.base);
         else {
           const hit = mustGet(t, map, op.id, args.base);
           map.delete(hit.id);
@@ -324,10 +352,14 @@ export function editElements(
         applied.push({ index, op: op.op, id: exposeId(t, id) });
       } catch (e) {
         if (!(e instanceof OpError)) throw e;
-        rejected.push({ index, op: op.op, reason: e.message });
+        if (e instanceof OpConflict) {
+          const { id, current, editedBy, seq } = e.edit;
+          rejected.push({ index, op: op.op, reason: e.message, id, current, editedBy, seq });
+        } else rejected.push({ index, op: op.op, reason: e.message });
       }
     });
   }, originOf(ctx));
+  touchLlm(t, [...touched].filter((id) => map.has(id)));
 
   return {
     applied,

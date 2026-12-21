@@ -2,7 +2,7 @@ import * as Y from "yjs";
 import { canvasSize } from "../catalog/docking.js";
 import { getEntry, textBounds } from "../catalog/catalog.js";
 import type { DocHost, HostedDoc } from "../server/host.js";
-import { getVariantCanvas, getVariantElements, listElements } from "../model/doc.js";
+import { elementToPlain, getVariantCanvas, getVariantElements, listElements } from "../model/doc.js";
 import type { Canvas, Element } from "../model/types.js";
 import { generateWf, type GeneratedWf } from "../wf/generate.js";
 import { diagnosticsWithElementIds, type DiagnosticWithElement } from "../wf/apply.js";
@@ -13,6 +13,10 @@ export interface ToolContext {
   session: string;
   /** doc of the last open_canvas */
   activeDoc?: string;
+  /** stderr logger of `cw mcp`; unset in tests */
+  log?: (line: string) => void;
+  /** the URLs were logged already (once per process) */
+  urlsLogged?: boolean;
 }
 
 export function originOf(ctx: ToolContext): string {
@@ -50,18 +54,51 @@ export function localId(t: Pick<Target, "screenId" | "variantId">, ref: string):
 
 /** Thrown when an LLM write touches elements a human changed after its `base` (D11). */
 export class HumanEditedError extends Error {
-  constructor(readonly ids: string[]) {
+  readonly ids: string[];
+  constructor(readonly edits: HumanEdit[]) {
+    const ids = edits.map((e) => e.id);
     super(
       `${ids.length === 1 ? "element was" : "elements were"} changed by a human after your last read: ${ids.join(", ")}. Nothing was applied. Call read_canvas again and work from the current version.`,
     );
+    this.ids = ids;
   }
 }
 
-/** Ids (exposed form) among `ids` that a human changed after `base`. */
-export function humanEditedSince(t: Target, ids: Iterable<string>, base: number): string[] {
-  const out: string[] = [];
-  for (const id of ids) if (t.doc.lastHumanSeq(t.screenId, t.variantId, id) > base) out.push(exposeId(t, id));
+/** A rejected element: a human changed or deleted it after `base` (§6a rule 2). */
+export interface HumanEdit {
+  /** exposed id */
+  id: string;
+  /** the element as it is now; null when a human deleted it */
+  current: Element | null;
+  /** user id of the human who made the last change */
+  editedBy: string;
+  seq: number;
+  kind: "add" | "update" | "delete";
+}
+
+/** The elements among `ids` (bare ids) that a human changed or deleted after `base`. */
+export function humanEditsSince(t: Target, ids: Iterable<string>, base: number): HumanEdit[] {
+  const out: HumanEdit[] = [];
+  const map = getVariantElements(t.variant);
+  for (const id of ids) {
+    const edit = t.doc.lastHumanEdit(t.screenId, t.variantId, id);
+    if (!edit || edit.seq <= base) continue;
+    const m = map.get(id);
+    out.push({ id: exposeId(t, id), current: m ? elementToPlain(m) : null, editedBy: edit.author, seq: edit.seq, kind: edit.kind });
+  }
   return out;
+}
+
+/** Marks the LLM as active on the doc (awareness `activeAt`), and optionally where it looked or worked. */
+export function touchLlm(
+  t: Pick<Target, "doc"> & Partial<Pick<Target, "screenId" | "variantId">>,
+  selection?: string[],
+): void {
+  t.doc.touchLlm({
+    ...(t.screenId !== undefined ? { screen: t.screenId } : {}),
+    ...(t.variantId !== undefined ? { variant: t.variantId } : {}),
+    ...(selection !== undefined ? { selection } : {}),
+  });
 }
 
 export function exposeId(t: Pick<Target, "screenId" | "variantId">, id: string): string {

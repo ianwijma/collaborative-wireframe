@@ -143,8 +143,8 @@ export function applyWf(
   variantId: string,
   text: string,
   origin: unknown,
-  /** D11: called with the ids of the elements the write would update or delete; may throw to reject the whole write */
-  guard?: (touchedIds: string[]) => void,
+  /** D11: called with the ids of the elements the write would update or delete and the parsed elements it would add; may throw to reject the whole write */
+  guard?: (touchedIds: string[], added: readonly ParsedElement[]) => void,
 ): ApplyResult {
   const variant = getVariant(doc, screenId, variantId);
   if (!variant) throw new Error(`unknown screen/variant: ${screenId}/${variantId}`);
@@ -184,7 +184,7 @@ export function applyWf(
   const idFor = new Map<ParsedElement, string>(match.matched.map(([id, p]) => [p, id]));
   if (guard) {
     const changing = match.matched.filter(([id, p]) => wouldChange(byId.get(id)!, p)).map(([id]) => id);
-    guard([...changing, ...match.deleted]);
+    guard([...changing, ...match.deleted], match.added);
   }
 
   const updated: string[] = [];

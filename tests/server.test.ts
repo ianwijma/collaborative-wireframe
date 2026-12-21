@@ -1,6 +1,6 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
@@ -145,7 +145,7 @@ describe("port (D60)", () => {
     cleanup.push(() => host.close());
     const http = await host.ensureServer();
     expect(http.port).toBeGreaterThan(taken);
-    expect(http.host).toBe("127.0.0.1");
+    expect(http.host).toBe("0.0.0.0");
   });
 
   it("uses the preferred port when it is free", async () => {
@@ -206,6 +206,95 @@ describe("y-websocket client against the host", () => {
     clientDoc.transact(() => clientElements().get(id)!.set("x", 40));
     await expectEventually(() => readCanvas(ctx, {}).elements[0]?.rect.x === 40);
     expect(readCanvas(ctx, {}).text).toContain("btn 40 20 160 64 Go");
+  });
+
+  it("shows the LLM awareness state after an edit and stamps a socket edit with the user id", async () => {
+    const ctx = createContext({ port: 0, webRoot });
+    cleanup.push(() => ctx.host.close());
+    const opened = await openCanvas(ctx, {});
+    const url = new URL(opened.url);
+    const clientDoc = new Y.Doc();
+    const provider = new WebsocketProvider(`ws://127.0.0.1:${url.port}/sync`, "default", clientDoc, {
+      WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
+      params: { token: url.searchParams.get("token")! },
+      disableBc: true,
+    });
+    cleanup.push(() => provider.destroy());
+    await new Promise<void>((resolve) => provider.once("sync", () => resolve()));
+    const llmState = () =>
+      [...provider.awareness.getStates().values()].find((s) => (s as { user?: { kind?: string } }).user?.kind === "llm") as
+        | Record<string, unknown>
+        | undefined;
+    // the state set by open_canvas is part of the initial awareness send
+    await expectEventually(() => llmState() !== undefined);
+
+    provider.awareness.setLocalState({
+      user: { id: "u-ana", name: "Ana", color: "#2563eb", kind: "human" },
+      screen: "",
+      variant: "main",
+      selection: [],
+      cursor: null,
+      dragging: null,
+    });
+    const screenId = [...clientDoc.getMap<Y.Map<unknown>>("screens").keys()][0]!;
+    const res = editElements(ctx, {
+      screen: screenId,
+      base: 0,
+      summary: "add",
+      ops: [{ op: "add", type: "btn", x: 20, y: 20, w: 120, h: 44, props: { label: "Go" } }],
+    });
+    const id = res.newIds[0]!.split("/")[2]!;
+    await expectEventually(() => (llmState()?.selection as string[] | undefined)?.[0] === id);
+    expect(llmState()).toMatchObject({
+      user: { id: "llm", name: "Claude", color: "#c2410c", kind: "llm" },
+      screen: screenId,
+      variant: "main",
+      selection: [id],
+      cursor: null,
+      dragging: null,
+    });
+    expect(typeof llmState()!.activeAt).toBe("number");
+
+    // an edit over the socket is stamped with the user id from that socket's awareness
+    await expectEventually(() => ctx.host.get("default")!.online().some((o) => o.state.user.id === "u-ana"));
+    const els = getVariantElements((clientDoc.getMap<Y.Map<unknown>>("screens").get(screenId)!.get("variants") as Y.Map<Y.Map<unknown>>).get("main")!);
+    await expectEventually(() => els.has(id));
+    clientDoc.transact(() => els.get(id)!.set("x", 77));
+    await expectEventually(() => ctx.host.get("default")!.elementEdit(screenId, "main", id)?.author === "u-ana");
+    expect(ctx.host.get("default")!.elementEdit(screenId, "main", id)).toMatchObject({ kind: "update", author: "u-ana" });
+    expect(ctx.host.get("default")!.lastHuman()?.state.user.id).toBe("u-ana");
+    // a stale LLM edit is rejected and names her
+    const stale = editElements(ctx, { screen: screenId, base: res.base, summary: "stale", ops: [{ op: "update", id, set: { x: 5 } }] });
+    expect(stale.rejected[0]).toMatchObject({ editedBy: "u-ana", current: { x: 77 } });
+  });
+});
+
+describe("all interfaces (D64)", () => {
+  it("binds 0.0.0.0 by default, keeps 127.0.0.1 for url() and lists one LAN url per non-internal IPv4", async () => {
+    const host = new DocHost({ port: 0, webRoot });
+    host.ensureDoc("default");
+    const http = await host.ensureServer();
+    cleanup.push(() => host.close());
+    expect(http.host).toBe("0.0.0.0");
+    expect(host.url("default")).toBe(`http://127.0.0.1:${http.port}/?doc=default&token=${http.token}`);
+    const expected = Object.values(networkInterfaces())
+      .flatMap((l) => l ?? [])
+      .filter((i) => i.family === "IPv4" && !i.internal)
+      .map((i) => `http://${i.address}:${http.port}/?doc=default&token=${http.token}`);
+    expect(host.lanUrls("default")).toEqual(expected);
+    for (const u of host.lanUrls("default")) expect(u).toMatch(/^http:\/\/\d+\.\d+\.\d+\.\d+:\d+\/\?doc=default&token=[\w-]+$/);
+    // the token is still required on every interface
+    expect((await rawGet(http.port, "/")).status).toBe(403);
+  });
+
+  it("a loopback bindHost has no LAN urls", async () => {
+    const host = new DocHost({ port: 0, webRoot, bindHost: "127.0.0.1" });
+    host.ensureDoc("default");
+    const http = await host.ensureServer();
+    cleanup.push(() => host.close());
+    expect(http.host).toBe("127.0.0.1");
+    expect(host.lanUrls("default")).toEqual([]);
+    expect(host.url("default")).toContain("http://127.0.0.1:");
   });
 });
 

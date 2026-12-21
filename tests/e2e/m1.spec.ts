@@ -1,36 +1,8 @@
 import { mkdirSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { expect, test, type Page } from "@playwright/test";
+import { art as board, chip, connect, fillPrompt, type Json } from "./helpers";
 
-const CLI = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 const SHOTS = "/tmp/cw-shots";
-
-type Json = Record<string, any>;
-
-async function connect(): Promise<{ client: Client; call: (name: string, args?: Json) => Promise<Json> }> {
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [CLI, "mcp"],
-    env: { ...getDefaultEnvironment(), CW_NO_OPEN: "1" },
-    stderr: "inherit",
-  });
-  const client = new Client({ name: "cw-e2e", version: "0.0.0" });
-  await client.connect(transport);
-  const call = async (name: string, args: Json = {}): Promise<Json> => {
-    const res = (await client.callTool({ name, arguments: args })) as {
-      content: Array<{ type: string; text: string }>;
-      isError?: boolean;
-    };
-    expect(res.isError ?? false, res.content[0]?.text).toBe(false);
-    return JSON.parse(res.content[0]!.text) as Json;
-  };
-  return { client, call };
-}
-
-const board = (page: Page) => page.locator(".board svg");
-const chip = (page: Page) => page.locator(".chip");
 
 test("two browsers follow MCP edits and write_wf", async ({ browser }, testInfo) => {
   const { client, call } = await connect();
@@ -39,9 +11,10 @@ test("two browsers follow MCP edits and write_wf", async ({ browser }, testInfo)
     const { url } = await call("open_canvas");
     const pages = [await context.newPage(), await context.newPage()];
     const errors: string[] = [];
-    for (const p of pages) {
+    for (const [i, p] of pages.entries()) {
       p.on("pageerror", (e) => errors.push(String(e)));
       await p.goto(url);
+      if (i === 0) await fillPrompt(p, "Ana"); // same context: the second page reuses the stored name
     }
     for (const p of pages) {
       await expect(board(p)).toBeVisible();
@@ -57,7 +30,10 @@ test("two browsers follow MCP edits and write_wf", async ({ browser }, testInfo)
       expect(canvas.x).toBe(0);
       expect(canvas.width).toBe(vp.width);
       expect(canvas.y).toBeCloseTo(bar.y + bar.height, 0);
-      expect(canvas.y + canvas.height).toBeCloseTo(vp.height, 0);
+      // M2: the bottom toolbar sits under the canvas and ends at the viewport bottom
+      const toolbar = (await p1.locator(".toolbar").boundingBox())!;
+      expect(canvas.y + canvas.height).toBeCloseTo(toolbar.y, 0);
+      expect(toolbar.y + toolbar.height).toBeCloseTo(vp.height, 0);
       const overflow = await p1.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       expect(overflow).toBeLessThanOrEqual(0);
     }
