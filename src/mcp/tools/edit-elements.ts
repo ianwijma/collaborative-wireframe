@@ -18,13 +18,15 @@ import { isPlainFlag } from "../../wf/parse.js";
 import { orderAbove, orderTop } from "../../model/order.js";
 import type { Element, ElementProps } from "../../model/types.js";
 import {
-  bareId,
   exposeId,
   exposedDiagnostics,
+  humanEditedSince,
+  localId,
   originOf,
   requireDoc,
   resolveTarget,
   snapshot,
+  type Target,
   type ToolContext,
 } from "../context.js";
 
@@ -119,12 +121,18 @@ function coord(n: number | undefined, name: string): number | undefined {
   return Number(fmtNum(n));
 }
 
-/** Box with x1 < x2 and y1 < y2: a negative w/h moves the origin instead. */
+/** Lines and arrows keep their direction: a negative w/h stays (like parse.ts). */
+function keepsDirection(type: string): boolean {
+  return type === "l" || type === "a";
+}
+
+/** Box with x1 < x2 and y1 < y2: a negative w/h moves the origin instead (not for `l` and `a`). */
 function normBox(
   x: number | undefined,
   w: number | undefined,
+  keepDirection = false,
 ): { x: number | undefined; w: number | undefined } {
-  if (x === undefined || w === undefined || w >= 0) return { x, w };
+  if (keepDirection || x === undefined || w === undefined || w >= 0) return { x, w };
   return { x: Number(fmtNum(x + w)), w: -w };
 }
 
@@ -135,10 +143,26 @@ function writeSizeEstimate(m: YElement): void {
   m.set("h", est.h);
 }
 
-function mustGet(map: YElements, ref: string): { id: string; m: YElement } {
-  const id = bareId(ref);
+/** Local id of a ref inside the target; a prefix of another screen/variant is an op error. */
+function localRef(t: Target, ref: string): string {
+  try {
+    return localId(t, ref);
+  } catch (e) {
+    throw new OpError((e as Error).message);
+  }
+}
+
+/** The element of an op that changes or removes it: rejected when a human changed it after `base` (D11). */
+function mustGet(t: Target, map: YElements, ref: string, base: number): { id: string; m: YElement } {
+  const id = localRef(t, ref);
   const m = map.get(id);
   if (!m) throw new OpError(`unknown element "${ref}"`);
+  const edited = humanEditedSince(t, [id], base);
+  if (edited.length > 0) {
+    throw new OpError(
+      `${edited[0]} was changed by a human after your last read (base ${base}); call read_canvas again and work from the current version`,
+    );
+  }
   return { id, m };
 }
 
@@ -152,11 +176,11 @@ function orderKey(map: YElements, id: string, aboveId: string | undefined): stri
   return orderAbove(above.order, next?.order);
 }
 
-function applyAdd(ctx: ToolContext, map: YElements, op: z.infer<typeof addOp>, taken: Set<string>, canvasW: { w: number; h: number }): string {
+function applyAdd(ctx: ToolContext, t: Target, map: YElements, op: z.infer<typeof addOp>, taken: Set<string>, canvasW: { w: number; h: number }): string {
   const entry = getEntry(op.type);
   if (!entry) throw new OpError(`unsupported type "${op.type}" (see list_element_types)`);
   const props = propsFromInput(op.props);
-  const aboveId = op.above_id === undefined ? undefined : bareId(op.above_id);
+  const aboveId = op.above_id === undefined ? undefined : localRef(t, op.above_id);
   let layer = op.layer ?? 0;
   if (aboveId !== undefined) {
     const above = map.get(aboveId);
@@ -165,8 +189,9 @@ function applyAdd(ctx: ToolContext, map: YElements, op: z.infer<typeof addOp>, t
     if (op.layer !== undefined && op.layer !== aboveLayer) throw new OpError(`above_id is on layer ${aboveLayer}, not ${op.layer}`);
     layer = aboveLayer;
   }
-  const bx = normBox(coord(op.x, "x"), coord(op.w, "w"));
-  const by = normBox(coord(op.y, "y"), coord(op.h, "h"));
+  const dir = keepsDirection(entry.type);
+  const bx = normBox(coord(op.x, "x"), coord(op.w, "w"), dir);
+  const by = normBox(coord(op.y, "y"), coord(op.h, "h"), dir);
   const id = newId((c) => taken.has(c));
   taken.add(id);
   const el: Element = {
@@ -198,8 +223,8 @@ function applyAdd(ctx: ToolContext, map: YElements, op: z.infer<typeof addOp>, t
   return id;
 }
 
-function applyUpdate(map: YElements, op: z.infer<typeof updateOp>): string {
-  const { id, m } = mustGet(map, op.id);
+function applyUpdate(t: Target, map: YElements, op: z.infer<typeof updateOp>, base: number): string {
+  const { id, m } = mustGet(t, map, op.id, base);
   const s = op.set;
   if (Object.keys(s).length === 0) throw new OpError("nothing to set");
   const type = m.get("type") as string;
@@ -214,8 +239,9 @@ function applyUpdate(map: YElements, op: z.infer<typeof updateOp>): string {
   const flags = s.props?.flags === undefined ? undefined : normalizeFlags(s.props.flags);
   const curX = coord(s.x, "x") ?? (m.get("x") as number | undefined);
   const curY = coord(s.y, "y") ?? (m.get("y") as number | undefined);
-  const bx = normBox(curX, coord(s.w, "w"));
-  const by = normBox(curY, coord(s.h, "h"));
+  const dir = keepsDirection(type);
+  const bx = normBox(curX, coord(s.w, "w"), dir);
+  const by = normBox(curY, coord(s.h, "h"), dir);
   // all validation is above; nothing is written before this point
   if (s.x !== undefined || (s.w !== undefined && bx.x !== curX)) m.set("x", bx.x);
   if (s.y !== undefined || (s.h !== undefined && by.x !== curY)) m.set("y", by.x);
@@ -243,9 +269,9 @@ function applyUpdate(map: YElements, op: z.infer<typeof updateOp>): string {
   return id;
 }
 
-function applyReorder(map: YElements, op: z.infer<typeof reorderOp>): string {
-  const { id, m } = mustGet(map, op.id);
-  const aboveId = op.above_id === undefined ? undefined : bareId(op.above_id);
+function applyReorder(t: Target, map: YElements, op: z.infer<typeof reorderOp>, base: number): string {
+  const { id, m } = mustGet(t, map, op.id, base);
+  const aboveId = op.above_id === undefined ? undefined : localRef(t, op.above_id);
   if (aboveId === id) throw new OpError("an element cannot be above itself");
   if (aboveId !== undefined) {
     const above = map.get(aboveId);
@@ -267,7 +293,7 @@ export interface EditResult {
   diagnostics: ReturnType<typeof exposedDiagnostics>;
 }
 
-/** M1: `base` is accepted but a stale base is not rejected (M2). */
+/** D11: an op on an element a human changed after `base` is rejected; the other ops are applied. */
 export function editElements(
   ctx: ToolContext,
   args: { screen: string; variant?: string | undefined; base: number; summary: string; ops: EditOp[] },
@@ -286,12 +312,12 @@ export function editElements(
       try {
         let id: string;
         if (op.op === "add") {
-          id = applyAdd(ctx, map, op, taken, size);
+          id = applyAdd(ctx, t, map, op, taken, size);
           newIds.push(exposeId(t, id));
-        } else if (op.op === "update") id = applyUpdate(map, op);
-        else if (op.op === "reorder") id = applyReorder(map, op);
+        } else if (op.op === "update") id = applyUpdate(t, map, op, args.base);
+        else if (op.op === "reorder") id = applyReorder(t, map, op, args.base);
         else {
-          const hit = mustGet(map, op.id);
+          const hit = mustGet(t, map, op.id, args.base);
           map.delete(hit.id);
           id = hit.id;
         }

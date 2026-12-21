@@ -14,6 +14,7 @@ Choices not yet covered by `docs/decisions.md`. Answered items move to the decis
 | OQ-36 | Content of a new doc. | One screen `Screen 1`, variant `main`, canvas `phone`, style `sketch`, no elements | `desktop` canvas; style `clean` |
 | OQ-37 | M1 chrome before the M2 panels exist. | Top bar: inert menu icon, screen name, sync status chip; canvas fills the rest; no rail/tabs/drawer | Show the rail/tabs disabled |
 | OQ-38 | Human identity in M1 (D22 asks name + colour once). | M1 creates a random stable user id in browser storage, no prompt; the prompt comes with presence in M2 | Prompt in M1 |
+| OQ-39 | How the published package gets IW. | The build copies IW v0.2.0 WASM + fonts into `dist/iw` (self-contained); the `file:` link is a dev dependency only | Publish IW privately |
 
 ## To be confirmed
 

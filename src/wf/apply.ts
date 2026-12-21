@@ -32,8 +32,12 @@ export interface ValidateResult {
 export function validateWf(text: string): ValidateResult {
   const parsed = parseWf(text);
   const iw = checkWf(text);
-  const diagnostics = [...parsed.diagnostics, ...iw.diagnostics].sort((a, b) => a.line - b.line || a.column - b.column);
-  const ours = parsed.diagnostics.length > 0 ? formatDiagnostics(parsed.diagnostics) : "";
+  // An unknown statement is reported once: drop our diagnostic when IW already reports that line.
+  // (Known-but-unsupported ones like `use`, `g`, `z` keep ours: it is an error, IW's is a warning.)
+  const iwLines = new Set(iw.diagnostics.map((d) => d.line));
+  const own = parsed.diagnostics.filter((d) => !(d.message.startsWith("unknown statement") && iwLines.has(d.line)));
+  const diagnostics = [...own, ...iw.diagnostics].sort((a, b) => a.line - b.line || a.column - b.column);
+  const ours = own.length > 0 ? formatDiagnostics(own) : "";
   const formatted = [ours, iw.formatted.trim()].filter((s) => s !== "").join("\n\n");
   return { ok: diagnostics.length === 0, diagnostics, formatted, parsed };
 }
@@ -59,6 +63,15 @@ export function diagnosticsWithElementIds(text: string, lines: readonly LineMapE
 
 function sameFlags(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((f, i) => f === b[i]);
+}
+
+/** Whether applying `p` over `old` changes any stored field (paint order not counted). */
+function wouldChange(old: Element, p: ParsedElement): boolean {
+  if (old.x !== p.x || old.y !== p.y || old.layer !== p.layer) return true;
+  if ((old.props.label ?? "") !== (p.props.label ?? "") || old.props.size !== p.props.size) return true;
+  if (!sameFlags(old.props.flags, p.props.flags)) return true;
+  const isPoint = getEntry(p.type)?.kind === "point";
+  return !isPoint && (old.w !== p.w || old.h !== p.h);
 }
 
 /** Keep the indices of a longest strictly increasing run of keys (those need no new key). */
@@ -124,18 +137,36 @@ function setIfDiff(m: YElement, key: string, value: number | undefined): boolean
  * stay). The canvas size/preset is replaced when the text has one; the style only when it has a
  * `style` statement.
  */
-export function applyWf(doc: Y.Doc, screenId: string, variantId: string, text: string, origin: unknown): ApplyResult {
+export function applyWf(
+  doc: Y.Doc,
+  screenId: string,
+  variantId: string,
+  text: string,
+  origin: unknown,
+  /** D11: called with the ids of the elements the write would update or delete; may throw to reject the whole write */
+  guard?: (touchedIds: string[]) => void,
+): ApplyResult {
   const variant = getVariant(doc, screenId, variantId);
   if (!variant) throw new Error(`unknown screen/variant: ${screenId}/${variantId}`);
   // Text without a canvas line is placed on the variant's own canvas, not on the phone default:
   // prepend the variant's canvas line (and style) so validation and parsing both see it.
+  // Likewise a text without a `style` line is validated and parsed with the variant's stored style
+  // (D53: text-overflow depends on the style), also when it has its own canvas line.
   let source = text;
   let offset = 0;
-  if (!parseWf(text).canvasDeclared) {
-    const canvas = getVariantCanvas(variant);
-    const head = [canvasLine(canvas), ...(canvas.style ? [`style ${canvas.style}`] : [])];
-    source = `${head.join("\n")}\n${text}`;
-    offset = head.length;
+  const pre = parseWf(text);
+  const canvas = getVariantCanvas(variant);
+  const head: string[] = [];
+  if (!pre.canvasDeclared) head.push(canvasLine(canvas));
+  if (!pre.styleDeclared && canvas.style) head.push(`style ${canvas.style}`);
+  if (!pre.canvasDeclared) {
+    if (head.length > 0) {
+      source = `${head.join("\n")}\n${text}`;
+      offset = head.length;
+    }
+  } else if (head.length > 0) {
+    // own canvas line, no style line: the stored style goes after the text (lines stay the LLM's)
+    source = `${text.endsWith("\n") ? text : `${text}\n`}${head.join("\n")}\n`;
   }
   const v = validateWf(source);
   if (!v.ok) {
@@ -151,6 +182,10 @@ export function applyWf(doc: Y.Doc, screenId: string, variantId: string, text: s
   const match = matchElements(existing, parsed.elements);
   const byId = new Map(existing.map((e) => [e.id, e]));
   const idFor = new Map<ParsedElement, string>(match.matched.map(([id, p]) => [p, id]));
+  if (guard) {
+    const changing = match.matched.filter(([id, p]) => wouldChange(byId.get(id)!, p)).map(([id]) => id);
+    guard([...changing, ...match.deleted]);
+  }
 
   const updated: string[] = [];
   const newIds: string[] = [];

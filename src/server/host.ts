@@ -13,20 +13,46 @@ export function isValidDocName(name: string): boolean {
   return DOC_NAME.test(name);
 }
 
+function isLlmOrigin(origin: unknown): boolean {
+  return typeof origin === "string" && origin.startsWith("llm:");
+}
+
 /** One document: the Y.Doc served to WS clients and edited by the MCP tools, plus its seq. */
 export class HostedDoc {
   /** in-memory counter, +1 per transaction with changes, any origin (OQ-32) */
   seq = 0;
   readonly sync: SyncDoc;
+  /** D11: `<screen>/<variant>/<id>` -> seq of the last non-LLM transaction that touched the element */
+  private readonly humanSeq = new Map<string, number>();
+  private pendingHuman = new Set<string>();
 
   constructor(
     readonly name: string,
     readonly ydoc: Y.Doc,
   ) {
     this.sync = new SyncDoc(ydoc);
+    // Observers run before the "update" event of the same transaction: collect here, stamp there.
+    ydoc.getMap("screens").observeDeep((events, tr) => {
+      if (isLlmOrigin(tr.origin)) return;
+      for (const ev of events) {
+        const path = ev.path as Array<string | number>;
+        if (path[1] !== "variants" || path[3] !== "elements" || path.length < 4) continue;
+        const prefix = `${String(path[0])}/${String(path[2])}/`;
+        if (path.length === 4) {
+          for (const k of (ev as Y.YMapEvent<unknown>).keysChanged) this.pendingHuman.add(prefix + k);
+        } else this.pendingHuman.add(prefix + String(path[4]));
+      }
+    });
     ydoc.on("update", () => {
       this.seq++;
+      for (const k of this.pendingHuman) this.humanSeq.set(k, this.seq);
+      this.pendingHuman = new Set();
     });
+  }
+
+  /** D11: seq of the last human (non-LLM) change to this element; 0 if none since the host started. */
+  lastHumanSeq(screenId: string, variantId: string, id: string): number {
+    return this.humanSeq.get(`${screenId}/${variantId}/${id}`) ?? 0;
   }
 
   /** number of connected WebSocket clients (browser tabs) */

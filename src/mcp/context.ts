@@ -32,10 +32,36 @@ export interface Target {
   variant: Y.Map<unknown>;
 }
 
-/** Last path segment of an exposed id `<screen>/<variant>/<id>`; a bare id stays as it is. */
-export function bareId(id: string): string {
-  const i = id.lastIndexOf("/");
-  return i < 0 ? id : id.slice(i + 1);
+/**
+ * The element id inside `t` for a ref: a bare id, or an exposed id `<screen>/<variant>/<id>` whose
+ * screen and variant must be those of `t` (an id never resolves in another screen/variant).
+ * Throws an Error with a message for the LLM.
+ */
+export function localId(t: Pick<Target, "screenId" | "variantId">, ref: string): string {
+  if (!ref.includes("/")) return ref;
+  const parts = ref.split("/");
+  const [screen, variant, id] = parts;
+  if (parts.length !== 3 || !id) throw new Error(`bad element id "${ref}": expected "<screen>/<variant>/<id>"`);
+  if (screen !== t.screenId || variant !== t.variantId) {
+    throw new Error(`element id "${ref}" belongs to ${screen}/${variant}, not ${t.screenId}/${t.variantId}`);
+  }
+  return id;
+}
+
+/** Thrown when an LLM write touches elements a human changed after its `base` (D11). */
+export class HumanEditedError extends Error {
+  constructor(readonly ids: string[]) {
+    super(
+      `${ids.length === 1 ? "element was" : "elements were"} changed by a human after your last read: ${ids.join(", ")}. Nothing was applied. Call read_canvas again and work from the current version.`,
+    );
+  }
+}
+
+/** Ids (exposed form) among `ids` that a human changed after `base`. */
+export function humanEditedSince(t: Target, ids: Iterable<string>, base: number): string[] {
+  const out: string[] = [];
+  for (const id of ids) if (t.doc.lastHumanSeq(t.screenId, t.variantId, id) > base) out.push(exposeId(t, id));
+  return out;
 }
 
 export function exposeId(t: Pick<Target, "screenId" | "variantId">, id: string): string {

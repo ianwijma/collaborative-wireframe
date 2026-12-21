@@ -8,6 +8,7 @@ import { openCanvas } from "../src/mcp/tools/open-canvas.js";
 import { readCanvas } from "../src/mcp/tools/read-canvas.js";
 import { writeWf } from "../src/mcp/tools/write-wf.js";
 import type { ToolContext } from "../src/mcp/context.js";
+import { getVariant, getVariantElements, listElements, type YElement } from "../src/model/doc.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 
@@ -24,6 +25,13 @@ async function open(): Promise<{ ctx: ToolContext; screen: string }> {
   cleanup.push(() => ctx.host.close());
   await openCanvas(ctx, {});
   return { ctx, screen: readCanvas(ctx, {}).screen };
+}
+
+/** A human (non-LLM origin) transaction on one element; `id` may be exposed or bare. */
+function humanEdit(ctx: ToolContext, screen: string, id: string, fn: (m: YElement) => void): void {
+  const doc = ctx.host.get("default")!.ydoc;
+  const map = getVariantElements(getVariant(doc, screen)!);
+  doc.transact(() => fn(map.get(id.split("/").pop()!)!), "human:test");
 }
 
 const add = (type: string, x: number, y: number, w?: number, h?: number, label?: string) => ({
@@ -252,12 +260,88 @@ describe("edit_elements", () => {
     expect(res.diagnostics).toEqual([]);
   });
 
-  it("accepts a stale base in M1", async () => {
+  it("accepts a stale base when no human touched the element", async () => {
     const { ctx, screen } = await open();
     editElements(ctx, { screen, base: 0, summary: "1", ops: [add("btn", 20, 20, 100, 40, "A")] });
     const res = editElements(ctx, { screen, base: 0, summary: "2", ops: [add("btn", 20, 80, 100, 40, "B")] });
     expect(res.rejected).toEqual([]);
     expect(res.base).toBe(2);
+  });
+
+  it("keeps the direction of lines and arrows (negative w/h), still normalises boxes", async () => {
+    const { ctx, screen } = await open();
+    const res = editElements(ctx, {
+      screen,
+      base: 0,
+      summary: "dir",
+      ops: [add("l", 200, 200, -100, -40), add("a", 300, 100, -50, 30), add("btn", 300, 200, -100, -40, "B")],
+    });
+    expect(res.rejected).toEqual([]);
+    const stored = ctx.host.get("default")!.ydoc;
+    const els = listElements(getVariantElements(getVariant(stored, screen)!));
+    expect(els.map((e) => [e.type, e.x, e.y, e.w, e.h])).toEqual([
+      ["l", 200, 200, -100, -40],
+      ["a", 300, 100, -50, 30],
+      ["btn", 200, 160, 100, 40],
+    ]);
+    const l = els[0]!;
+    const up = editElements(ctx, { screen, base: res.base, summary: "flip", ops: [{ op: "update", id: `${screen}/main/${l.id}`, set: { w: -30, h: 10 } }] });
+    expect(up.rejected).toEqual([]);
+    const after = listElements(getVariantElements(getVariant(stored, screen)!))[0]!;
+    expect([after.x, after.y, after.w, after.h]).toEqual([200, 200, -30, 10]);
+  });
+
+  it("rejects ops on elements a human changed after base (D11) and applies the rest", async () => {
+    const { ctx, screen } = await open();
+    const first = editElements(ctx, { screen, base: 0, summary: "two", ops: [add("btn", 20, 20, 100, 40, "A"), add("btn", 20, 80, 100, 40, "B")] });
+    const [a, b] = first.newIds as [string, string];
+    const read = readCanvas(ctx, {});
+    humanEdit(ctx, screen, a, (m) => m.set("x", 99));
+    const res = editElements(ctx, {
+      screen,
+      base: read.base,
+      summary: "stale",
+      ops: [
+        { op: "update", id: a, set: { x: 5 } },
+        { op: "delete", id: a },
+        { op: "reorder", id: a },
+        { op: "update", id: b, set: { x: 7 } },
+      ],
+    });
+    expect(res.applied.map((x) => x.index)).toEqual([3]);
+    expect(res.rejected.map((x) => x.index)).toEqual([0, 1, 2]);
+    expect(res.rejected[0]!.reason).toContain(a);
+    expect(res.rejected[0]!.reason).toMatch(/read_canvas/);
+    const els = readCanvas(ctx, {}).elements;
+    expect(els.find((e) => e.id === a)!.rect.x).toBe(99);
+    expect(els.find((e) => e.id === b)!.rect.x).toBe(7);
+    // after a fresh read the human's version can be changed
+    const fresh = editElements(ctx, { screen, base: res.base, summary: "ok", ops: [{ op: "update", id: a, set: { x: 5 } }] });
+    expect(fresh.rejected).toEqual([]);
+  });
+
+  it("an exposed id only resolves inside its own screen/variant", async () => {
+    const { ctx, screen } = await open();
+    const res = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
+    const id = res.newIds[0]!;
+    const bare = id.split("/")[2]!;
+    const bad = editElements(ctx, {
+      screen,
+      base: res.base,
+      summary: "wrong prefix",
+      ops: [
+        { op: "update", id: `other/main/${bare}`, set: { x: 1 } },
+        { op: "delete", id: `${screen}/v2/${bare}` },
+        { op: "reorder", id: id, above_id: `other/main/${bare}` },
+        { op: "update", id: `a/b/c/${bare}`, set: { x: 1 } },
+        { op: "update", id, set: { x: 2 } },
+        { op: "update", id: bare, set: { x: 3 } },
+      ],
+    });
+    expect(bad.rejected.map((r) => r.index)).toEqual([0, 1, 2, 3]);
+    expect(bad.rejected[0]!.reason).toMatch(/belongs to other\/main/);
+    expect(bad.applied.map((x) => x.index)).toEqual([4, 5]);
+    expect(readCanvas(ctx, {}).elements).toHaveLength(1);
   });
 });
 
@@ -326,6 +410,32 @@ describe("write_wf (D53)", () => {
     expect(r.formatted).not.toBe("");
     expect(readCanvas(ctx, {}).elements).toEqual([]);
     expect(ctx.host.get("default")!.seq).toBe(0);
+  });
+
+  it("rejects the whole write when a human changed an element it would update or delete (D11)", async () => {
+    const { ctx, screen } = await open();
+    writeWf(ctx, { screen, base: 0, summary: "draw", text: TEXT });
+    const read = readCanvas(ctx, {});
+    const [btnId, textId] = read.elements.map((e) => e.id) as [string, string];
+    humanEdit(ctx, screen, btnId, (m) => m.set("x", 24));
+    const seq = ctx.host.get("default")!.seq;
+    // moves the human-edited button back and relabels the text: one touched element rejects all
+    const r = writeWf(ctx, { screen, base: read.base, summary: "stale", text: "phone\nstyle sketch\nbtn 21 20 141 84 Go\nt 20 100 Hello there\n" });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.humanEdited).toEqual([btnId]);
+    expect(r.formatted).toContain(btnId);
+    expect(r.formatted).toMatch(/read_canvas/);
+    expect(ctx.host.get("default")!.seq).toBe(seq);
+    expect(readCanvas(ctx, {}).elements.find((e) => e.id === textId)!.props.label).toBe("Hello");
+    // deleting it is rejected too; leaving it as it is (untouched) is fine
+    const del = writeWf(ctx, { screen, base: read.base, summary: "del", text: "phone\nstyle sketch\nt 20 100 Hello\n" });
+    expect(del.ok).toBe(false);
+    const keep = writeWf(ctx, { screen, base: read.base, summary: "keep", text: "phone\nstyle sketch\nbtn 24 20 144 64 Go\nt 20 100 Hello there\n" });
+    expect(keep.ok, JSON.stringify(keep)).toBe(true);
+    // after a fresh read the write goes through
+    const fresh = readCanvas(ctx, {});
+    expect(writeWf(ctx, { screen, base: fresh.base, summary: "ok", text: "phone\nstyle sketch\nt 20 100 Hello there\n" }).ok).toBe(true);
   });
 
   it("writes with origin llm:<session>", async () => {

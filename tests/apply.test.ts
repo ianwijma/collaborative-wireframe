@@ -29,6 +29,13 @@ describe("validateWf (D53)", () => {
     expect(outside.ok).toBe(false);
   });
 
+  it("reports an unknown statement once", () => {
+    const v = validateWf("phone\nbogus 1 2 3\nbtn 20 20 120 60 A\n");
+    expect(v.ok).toBe(false);
+    expect(v.diagnostics.filter((d) => d.line === 2)).toHaveLength(1);
+    expect(v.formatted.match(/bogus 1 2 3/g)).toHaveLength(1);
+  });
+
   it("rejects use, g and z with our own diagnostics in the IW shape", () => {
     for (const stmt of ["use parts/header.wf", "g 39 84.4", "z 1"]) {
       const v = validateWf(`phone\n${stmt}\nbtn 20 20 120 60 A\n`);
@@ -62,6 +69,16 @@ describe("applyWf", () => {
     const nav = t.elements().find((e) => e.type === "nav")!;
     expect(nav.w).toBe(1440);
     expect(t.elements().find((e) => e.type === "b")).toMatchObject({ x: 1000, w: 200 });
+  });
+
+  it("validates with the stored style when the text has a canvas line but no style line", () => {
+    const t = docWith({ preset: "phone", style: "sketch" }, []);
+    const r = applyWf(t.doc, SCREEN, VARIANT, "phone\nbtn 20 20 120 60 WWWWWWWWWWWWWWWWWWWW", "llm:1");
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.diagnostics.some((d) => d.kind === "text-overflow")).toBe(true);
+    expect(r.diagnostics.every((d) => d.line <= 2)).toBe(true);
+    expect(t.elements()).toEqual([]);
   });
 
   it("reports diagnostic lines of the given text when the canvas line was added", () => {

@@ -35,6 +35,8 @@ export function encodeLabel(raw: string | undefined): string {
       else if (c === "\\") out += next !== undefined && ";#\"\\".includes(next) ? "\\\\" : "\\";
       else out += c;
     }
+    // a literal `\.5` would read back as the escaped flag word `.5`: double the backslash
+    if (/^\\\.[a-z]*\d*$/.test(out) && out.length > 2) out = `\\${out}`;
     return out;
   });
   const body = words.join(" ");

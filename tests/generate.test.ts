@@ -111,6 +111,15 @@ describe("label encoding", () => {
     }
   });
 
+  it("a label with a literal backslash before a flag-shaped word round-trips", () => {
+    for (const label of ["\\.5", "x \\.com", "\\\\.5", ".5"]) {
+      const f = fixture("l", { preset: "phone" }, [["t", [10, 10], label]]);
+      const g = generateWf(f);
+      expect(checkWf(g.text).diagnostics, `${JSON.stringify(label)} -> ${g.text}`).toEqual([]);
+      expect(parseWf(g.text).elements[0]!.props.label, g.text).toBe(label);
+    }
+  });
+
   it("encoded labels survive IW with no diagnostics", () => {
     for (const label of ["a; b", 'say "hi"', "Issue #42", "done #", "Save .5", "Visit .com", "  padded  ", "C:\\temp", "#fff"]) {
       const f = fixture("l", { preset: "phone" }, [["t", [10, 10], label]]);
