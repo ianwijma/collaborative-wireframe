@@ -16,7 +16,7 @@ export interface HttpOptions {
   target: SyncTarget;
   /** directory with the built web app (index.html at its root) */
   webRoot?: string;
-  /** OQ-33: 127.0.0.1 in M1 */
+  /** D64: all interfaces (`0.0.0.0`) by default; the token is still required */
   bindHost?: string;
   /** preferred port; the next free one is used when taken (D60) */
   port: number;
@@ -127,7 +127,7 @@ function refuseUpgrade(socket: import("node:stream").Duplex, status: number, tex
 
 /** HTTP + WebSocket server. Every request needs the token, except `/assets/**` and `/iw/**`. */
 export async function startHttp(opts: HttpOptions): Promise<RunningHttp> {
-  const host = opts.bindHost ?? "127.0.0.1";
+  const host = opts.bindHost ?? "0.0.0.0";
   const token = opts.token ?? newToken();
   const root = resolve(opts.webRoot ?? defaultWebRoot());
 

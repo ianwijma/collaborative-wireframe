@@ -49,7 +49,7 @@ describe("doc layout", () => {
     expect(screen.get("main")).toBe(variantId);
     const variant = getVariant(doc, screenId)!;
     expect(variant.get("parent")).toBe("");
-    expect(getVariantCanvas(variant)).toEqual({ preset: "phone", style: "sketch" });
+    expect(getVariantCanvas(variant)).toEqual({ preset: "phone", style: "clean" });
     expect(getVariantElements(variant).size).toBe(0);
   });
 

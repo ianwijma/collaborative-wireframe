@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { WebsocketProvider } from "y-websocket";
+import type { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
-import { getUserId } from "./identity";
 
 export type SyncStatus = "connecting" | "synced" | "offline";
 
@@ -19,8 +19,13 @@ export function readSession(search: string = location.search): Session | undefin
 }
 
 /** One Y.Doc synced over `/sync`, plus the connection status for the chip. */
-export function useSync(session: Session | undefined): { ydoc: Y.Doc | undefined; status: SyncStatus } {
+export function useSync(session: Session | undefined): {
+  ydoc: Y.Doc | undefined;
+  awareness: Awareness | undefined;
+  status: SyncStatus;
+} {
   const [ydoc, setYdoc] = useState<Y.Doc>();
+  const [awareness, setAwareness] = useState<Awareness>();
   const [status, setStatus] = useState<SyncStatus>("connecting");
 
   useEffect(() => {
@@ -30,8 +35,6 @@ export function useSync(session: Session | undefined): { ydoc: Y.Doc | undefined
     const provider = new WebsocketProvider(`${proto}//${location.host}/sync`, session.docId, doc, {
       params: { token: session.token },
     });
-    provider.awareness.setLocalStateField("user", { id: getUserId() });
-
     let connected = false;
     const update = () => {
       if (!connected) return;
@@ -45,13 +48,15 @@ export function useSync(session: Session | undefined): { ydoc: Y.Doc | undefined
     });
     provider.on("sync", update);
     setYdoc(doc);
+    setAwareness(provider.awareness);
 
     return () => {
       provider.destroy();
       doc.destroy();
       setYdoc(undefined);
+      setAwareness(undefined);
     };
   }, [session?.docId, session?.token]);
 
-  return { ydoc, status };
+  return { ydoc, awareness, status };
 }
