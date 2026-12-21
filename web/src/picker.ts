@@ -42,6 +42,8 @@ export const PICKER_NAMES: Readonly<Record<string, string>> = {
   h: "Heading",
   dim: "Dim",
   blur: "Blur",
+  // not a catalog type (never in the picker); names a part instance in the layers list
+  part: "Part",
 };
 
 /** Form types: the catalog `box` group is split in Basic and Form (the catalog has no such split). */

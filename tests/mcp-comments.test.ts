@@ -24,7 +24,8 @@ import {
   setCommentStatus,
   type AuthorRef,
 } from "../src/model/comments.js";
-import { getVariant, getVariantElements, listElements } from "../src/model/doc.js";
+import { addScreen, getVariant, getVariantElements, listElements } from "../src/model/doc.js";
+import { createVariant, deleteScreen, deleteVariant } from "../src/model/structure.js";
 import { LISTENING_GRACE_MS, type HostedDoc } from "../src/server/host.js";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -299,7 +300,8 @@ describe("wait_for_comments", () => {
     const { ctx, doc, screen } = await open();
     ctx.commentCursor = { doc: "default", cursor: 0 };
     const first = { cursor: 0 };
-    const other = comment(doc, "other-screen-id");
+    const otherScreen = addScreen(doc.ydoc, { name: "Other" });
+    const other = comment(doc, otherScreen.screenId, { variant: otherScreen.variantId });
     vi.useFakeTimers();
     const filtered = waitForComments(ctx, { screen, timeout_s: 1 });
     await vi.advanceTimersByTimeAsync(1000);
@@ -308,6 +310,27 @@ describe("wait_for_comments", () => {
     expect(ctx.commentCursor!.cursor).toBe(first.cursor);
     const all = await waitForComments(ctx, { timeout_s: 1 });
     expect(all.events.map((e) => e.comment!.id)).toEqual([other]);
+  });
+
+  it("D87: deleting a variant or a screen makes no comment event; a pending suggestion there goes stale (event)", async () => {
+    const { ctx, doc, screen } = await open();
+    const other = addScreen(doc.ydoc, { name: "Other" });
+    const { bare: id } = addButton(ctx, screen);
+    const b = createVariant(doc.ydoc, screen, "main", {}, "human:ana");
+    const onB = comment(doc, screen, { variant: b, elementIds: [id] });
+    const onOther = comment(doc, other.screenId, { variant: other.variantId });
+    const sug = suggest(ctx, { screen, variant: b, base: doc.seq, summary: "move", comment_id: onB, ops: [{ op: "update", id, set: { x: 50 } }] });
+    expect(sug.ok).toBe(true);
+    const since = doc.commentCursor;
+    deleteVariant(doc.ydoc, screen, b, "human:ana");
+    deleteScreen(doc.ydoc, other.screenId, "human:ana");
+    // a moved and a resolved comment are not new, replies or reopens; only the stale suggestion is told
+    expect(kinds(doc, since)).toEqual(["suggestion_stale"]);
+    expect(readComments(doc.ydoc).find((c) => c.id === onB)).toMatchObject({ variant: "main", elementIds: [], status: "open" });
+    expect(readComments(doc.ydoc).find((c) => c.id === onOther)!.status).toBe("resolved");
+    // list_comments still has both: the resolved one under status resolved, flagged
+    expect(listComments(ctx, { status: "resolved" }).map((t) => [t.id, t.containerGone])).toEqual([[onOther, true]]);
+    expect(listComments(ctx, {}).map((t) => [t.id, t.containerGone])).toEqual([[onB, false]]);
   });
 
   it("a comment that is new in the batch stays `new` after a reply", async () => {

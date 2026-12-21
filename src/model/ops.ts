@@ -1,5 +1,5 @@
 import * as Y from "yjs";
-import { estimateTextSize, getEntry } from "../catalog/catalog.js";
+import { PART_TYPE, estimateTextSize, getEntry } from "../catalog/catalog.js";
 import { canvasSize } from "../catalog/docking.js";
 import { fmtNum } from "../wf/generate.js";
 import { isPlainFlag } from "../wf/parse.js";
@@ -11,6 +11,7 @@ import {
   getVariantCanvas,
   getVariantElements,
   listElements,
+  parsePartContainer,
   plainToElement,
   type YElement,
   type YElements,
@@ -26,6 +27,8 @@ export interface PropsInput {
   flags?: string[];
   /** text size in px (whole number); null clears it */
   size?: number | null;
+  /** part instances only (type "part"): the part it shows; fixed once added */
+  partId?: string;
 }
 
 export type AddOp = {
@@ -60,6 +63,11 @@ export interface ApplyOpsOptions {
   resolveRef?: (ref: string) => string;
   /** Called with the bare id before an op updates, deletes or reorders it; throw an OpError to reject the op. */
   guard?: (id: string) => void;
+  /**
+   * Canvas size of a part by id (undefined: no such part). When set, `add` of a part instance is rejected for an unknown
+   * part and the instance gets the part's size (spec 3.3); without it the catalog default size is used.
+   */
+  partSize?: (partId: string) => { w: number; h: number } | undefined;
 }
 
 export interface OpOutcome {
@@ -106,8 +114,16 @@ function checkProps(input: PropsInput | undefined): void {
   }
 }
 
-function propsFromInput(input: PropsInput | undefined): ElementProps {
+function propsFromInput(input: PropsInput | undefined, type: string): ElementProps {
   checkProps(input);
+  if (type === PART_TYPE) {
+    if (input?.label || input?.flags?.length || typeof input?.size === "number") {
+      throw new OpError("a part instance has no label, flags or size");
+    }
+    if (typeof input?.partId !== "string" || input.partId === "") throw new OpError("a part instance needs props.partId");
+    return { flags: [], partId: input.partId };
+  }
+  if (input?.partId !== undefined) throw new OpError(`props.partId is only for type "${PART_TYPE}"`);
   const props: ElementProps = { flags: normalizeFlags(input?.flags ?? []) };
   if (input?.label) props.label = input.label;
   if (typeof input?.size === "number") props.size = input.size;
@@ -160,6 +176,9 @@ interface Ctx {
   createdBy: string;
   ref: (ref: string) => string;
   guard: (id: string) => void;
+  partSize: ((partId: string) => { w: number; h: number } | undefined) | undefined;
+  /** the container is a part: no part instances inside */
+  inPart: boolean;
 }
 
 /** The element of an op that changes or removes it. */
@@ -174,7 +193,10 @@ function mustGet(c: Ctx, ref: string): { id: string; m: YElement } {
 function applyAdd(c: Ctx, op: AddOp): string {
   const entry = getEntry(op.type);
   if (!entry) throw new OpError(`unsupported type "${op.type}" (see list_element_types)`);
-  const props = propsFromInput(op.props);
+  if (entry.type === PART_TYPE && c.inPart) throw new OpError("a part cannot contain a part instance");
+  const props = propsFromInput(op.props, entry.type);
+  const partSize = entry.type === PART_TYPE ? c.partSize?.(String(props.partId)) : undefined;
+  if (entry.type === PART_TYPE && c.partSize && !partSize) throw new OpError(`unknown part "${String(props.partId)}" (manage_parts shows the parts)`);
   const aboveId = op.above_id === undefined ? undefined : c.ref(op.above_id);
   let layer = op.layer ?? 0;
   if (aboveId !== undefined) {
@@ -209,6 +231,10 @@ function applyAdd(c: Ctx, op: AddOp): string {
     el.y = 0;
     el.w = c.size.w;
     el.h = c.size.h;
+  } else if (partSize) {
+    // a part instance has the size of its part and cannot be resized
+    el.w = partSize.w;
+    el.h = partSize.h;
   } else {
     el.w = bx.w ?? entry.defaultSize?.w ?? 0;
     el.h = by.w ?? entry.defaultSize?.h ?? 0;
@@ -229,6 +255,12 @@ function applyUpdate(c: Ctx, op: UpdateOp): string {
   }
   if (kind === "point" && (s.w !== undefined || s.h !== undefined)) {
     throw new OpError(`${type} has no w/h; its size follows the text (set props.size)`);
+  }
+  if (type === PART_TYPE) {
+    if (s.w !== undefined || s.h !== undefined) throw new OpError("a part instance has the size of its part; it cannot be resized");
+    if (s.props !== undefined) throw new OpError("a part instance has no props to change");
+  } else if (s.props?.partId !== undefined) {
+    throw new OpError(`props.partId is only for type "${PART_TYPE}"`);
   }
   checkProps(s.props);
   const flags = s.props?.flags === undefined ? undefined : normalizeFlags(s.props.flags);
@@ -300,6 +332,8 @@ export function applyOps(
     createdBy: opts.createdBy ?? origin,
     ref: opts.resolveRef ?? ((r) => r),
     guard: opts.guard ?? (() => undefined),
+    partSize: opts.partSize,
+    inPart: parsePartContainer(screenId) !== undefined,
   };
   const result: ApplyOpsResult = { addedIds: [], updatedIds: [], deletedIds: [], reorderedIds: [], outcomes: [] };
   doc.transact(() => {
@@ -359,6 +393,7 @@ export function diffToOps(before: readonly Element[], after: readonly Element[])
     if (a.props.label) props.label = a.props.label;
     if (a.props.flags && a.props.flags.length > 0) props.flags = [...a.props.flags];
     if (typeof a.props.size === "number") props.size = a.props.size;
+    if (a.type === PART_TYPE && typeof a.props.partId === "string") props.partId = a.props.partId;
     const op: AddOp = { op: "add", id: a.id, type: a.type, x: a.x, y: a.y };
     if (a.w !== undefined) op.w = a.w;
     if (a.h !== undefined) op.h = a.h;
@@ -383,6 +418,11 @@ export function diffToOps(before: readonly Element[], after: readonly Element[])
     }
     if (a.layer !== b.layer) set.layer = a.layer;
     const props: PropsInput = {};
+    if (a.type === PART_TYPE) {
+      // x, y, layer only; a part instance has no props to change
+      if (Object.keys(set).length > 0) ops.push({ op: "update", id: a.id, set });
+      continue;
+    }
     if (a.props.label !== b.props.label) props.label = a.props.label ?? "";
     if (a.props.size !== b.props.size) props.size = a.props.size ?? null;
     if (!sameJson(a.props.flags ?? [], b.props.flags ?? [])) props.flags = [...(a.props.flags ?? [])];

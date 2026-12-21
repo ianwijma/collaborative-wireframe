@@ -1,6 +1,8 @@
+import type * as Y from "yjs";
 import { z } from "zod";
+import { canvasSize } from "../../catalog/docking.js";
 import { commentExists } from "../../model/comments.js";
-import { getVariantElements } from "../../model/doc.js";
+import { getVariantCanvas, getVariantElements } from "../../model/doc.js";
 import { applyOps, OpError, type EditOp } from "../../model/ops.js";
 import type { Element } from "../../model/types.js";
 import {
@@ -22,12 +24,14 @@ import {
 export type { EditOp };
 
 export const editElementsDescription =
-  'Small changes to one screen/variant, in one transaction. ops: {op:"add", type, x, y, w?, h?, layer?, props?, above_id?} | {op:"update", id, set:{x?, y?, w?, h?, layer?, props?}} | {op:"delete", id} | {op:"reorder", id, above_id?}. props = {label?, flags?: [".d", ".red"], size?}. Ids are "<screen>/<variant>/<id>" as read_canvas returns them. Valid ops are applied, invalid ones come back in `rejected` with a reason. Point types (text, note, heading) get w/h from a text estimate. Pass the `base` of your last read_canvas. Call set_status(true) when you start a task and set_status(false) when you are done.';
+  'Small changes to one screen/variant (or one part: pass `part` instead of `screen`), in one transaction. ops: {op:"add", type, x, y, w?, h?, layer?, props?, above_id?} | {op:"update", id, set:{x?, y?, w?, h?, layer?, props?}} | {op:"delete", id} | {op:"reorder", id, above_id?}. props = {label?, flags?: [".d", ".red"], size?}. Ids are "<screen>/<variant>/<id>" as read_canvas returns them. Valid ops are applied, invalid ones come back in `rejected` with a reason. Point types (text, note, heading) get w/h from a text estimate. ' +
+  'Place a shared part with {op:"add", type:"part", x, y, props:{partId}} (it takes the part\'s size; move it with update x/y/layer). Part elements shown on a screen (ids "<screen>/<variant>/<partId>:<id>") are read-only: change them with `part`. Pass the `base` of your last read_canvas. Call set_status(true) when you start a task and set_status(false) when you are done.';
 
 const propsSchema = z.object({
   label: z.string().optional().describe('Text; "" clears it'),
   flags: z.array(z.string()).optional().describe('IW flags such as ".d", ".on", ".red", ".p70"; replaces the list'),
   size: z.number().nullable().optional().describe("Text size in px (whole number); null clears it"),
+  partId: z.string().optional().describe('Only for type "part": id of the part to place'),
 });
 
 const addOp = z.object({
@@ -59,8 +63,9 @@ const reorderOp = z.object({ op: z.literal("reorder"), id: z.string(), above_id:
 export const opSchema = z.discriminatedUnion("op", [addOp, updateOp, deleteOp, reorderOp]);
 
 export const editElementsShape = {
-  screen: z.string().describe("Screen id or name"),
+  screen: z.string().optional().describe("Screen id or name (required unless `part` is given)"),
   variant: z.string().optional().describe("Variant id or name; default: main"),
+  part: z.string().optional().describe("Part id or name: edit a shared part instead of a screen"),
   base: z.number().int().describe("`base` of your last read_canvas"),
   summary: z.string().describe("One line: what this change does"),
   comment_id: z.string().optional().describe("The comment this change answers (echoed in the result)"),
@@ -109,14 +114,27 @@ export interface EditResult {
 /** D11: an op on an element a human changed after `base` is rejected; the other ops are applied. */
 export function editElements(
   ctx: ToolContext,
-  args: { screen: string; variant?: string | undefined; base: number; summary: string; comment_id?: string | undefined; ops: EditOp[] },
+  args: {
+    screen?: string | undefined;
+    variant?: string | undefined;
+    part?: string | undefined;
+    base: number;
+    summary: string;
+    comment_id?: string | undefined;
+    ops: EditOp[];
+  },
 ): EditResult {
   const doc = requireDoc(ctx);
   checkBase(doc, args.base);
-  const t = resolveTarget(doc, args.screen, args.variant);
+  if (args.screen === undefined && args.part === undefined) throw new Error("pass `screen` (or `part`)");
+  const t = resolveTarget(doc, args.screen, args.variant, args.part);
   const map = getVariantElements(t.variant);
 
   const res = applyOps(doc.ydoc, t.screenId, t.variantId, args.ops, originOf(ctx), {
+    partSize: (partId) => {
+      const part = doc.ydoc.getMap<Y.Map<unknown>>("parts").get(partId);
+      return part ? canvasSize(getVariantCanvas(part)) : undefined;
+    },
     resolveRef: (ref) => localRef(t, ref),
     guard: (id) => {
       const [edit] = humanEditsSince(t, [id], args.base);

@@ -1,18 +1,34 @@
 import type { IncomingMessage } from "node:http";
 import { networkInterfaces } from "node:os";
 import type { WebSocket } from "ws";
-import type * as Y from "yjs";
+import * as Y from "yjs";
 import {
+  commentHomeExists,
   isSuggestionStale,
   readComments,
   readSuggestions,
   reconcileSuggestions,
   reopenCommentIds,
+  repairComments,
   resolvedSuggestionStatus,
   type Reply,
 } from "../model/comments.js";
-import { addScreen, createDoc, elementToPlain, getVariant, getVariantElements } from "../model/doc.js";
-import type { Element } from "../model/types.js";
+import { PART_TYPE } from "../catalog/catalog.js";
+import {
+  PART_VARIANT,
+  addScreen,
+  createDoc,
+  effectiveMain,
+  elementToPlain,
+  getVariant,
+  getVariantElements,
+  partContainerId,
+  plainToElement,
+  readCanvas,
+  sortedVariantIds,
+  writeCanvas,
+} from "../model/doc.js";
+import type { Canvas, Element } from "../model/types.js";
 import { LLM_USER, type AwarenessState, type LlmAwareness } from "../model/presence.js";
 import { startHttp, type RunningHttp } from "./http.js";
 import { DEFAULT_PORT } from "./port.js";
@@ -67,6 +83,30 @@ function replyKey(r: Reply): string {
   return `${r.id}|${r.author.id}|${r.at}`;
 }
 
+/** Plain copy of a screen variant, to bring it back when a merge leaves its screen without any variant. */
+interface VariantShadow {
+  name: string;
+  parent: string;
+  createdAt: number;
+  recommended: boolean;
+  canvas: Canvas;
+  elements: Element[];
+}
+
+/** Own fields of a screen (its variants have their own shadows). */
+interface ScreenShadow {
+  name: string;
+  order: string;
+}
+
+/** A screen a transaction deleted: what the repair needs to bring it back when the merge leaves the doc without any screen. */
+interface DeletedScreen extends ScreenShadow {
+  /** screens deleted by one transaction share a batch; a later batch is a more recent delete */
+  batch: number;
+  main: string | undefined;
+  variants: Array<{ vid: string; key: string; s: VariantShadow }>;
+}
+
 /** An LLM transaction has an origin `llm:<session>`; its comment changes make no event. */
 function isLlmOrigin(origin: unknown): boolean {
   return typeof origin === "string" && origin.startsWith("llm:");
@@ -87,6 +127,11 @@ function mergeKind(a: EditKind | undefined, b: EditKind): EditKind {
   if (a === undefined) return b;
   if (a === "delete" || b === "delete") return "delete";
   return a === "add" || b === "add" ? "add" : "update";
+}
+
+/** Key prefix of the elements of a part: `@part:<partId>/@part/` (same shape as `<screen>/<variant>/`). */
+function partPrefix(partId: string): string {
+  return `${partContainerId(partId)}/${PART_VARIANT}/`;
 }
 
 function isAwarenessState(s: unknown): s is AwarenessState {
@@ -112,7 +157,29 @@ export class HostedDoc {
   /** keys of human deletes still tracked, oldest first; capped at MAX_HUMAN_DELETES */
   private readonly humanDeleteKeys = new Set<string>();
   private pending = new Map<string, EditKind>();
+  /** containers (screen variants, or all variants of a new screen) added by the current transaction: copies take records from their source */
+  private pendingAdded: Array<{ screen: string; variant?: string }> = [];
+  /** key prefixes (`<screen>/`, `<screen>/<variant>/`, `@part:<id>/@part/`) of containers the current transaction removed */
+  private pendingRemoved: string[] = [];
   private pendingAuthor = "human";
+  /** `<screen>/<variant>` -> plain copy of the variant as of the last transaction that touched it (see repairScreens) */
+  private readonly variantShadow = new Map<string, VariantShadow>();
+  /** screen -> its effective main as of the last transaction that touched it */
+  private readonly mainShadow = new Map<string, string>();
+  /** screen -> its name and order as of the last transaction that touched it */
+  private readonly screenShadow = new Map<string, ScreenShadow>();
+  /** the screens of the most recent delete (with their variants), to bring them back when no screen is left */
+  private readonly deletedScreens = new Map<string, DeletedScreen>();
+  private deleteBatch = 0;
+  /** comments the repair resolved (id -> screen), to open them again when it brings their screen back */
+  private readonly repairResolved = new Map<string, string>();
+  /** shadows to refresh after the current transaction: variants (`<screen>/<variant>`) and screens */
+  private touchedVariants = new Set<string>();
+  private touchedScreens = new Set<string>();
+  /** `<screen>/<variant>` -> the transaction that added the variant (D11 for structure: pick/delete reject human-made variants after `base`) */
+  private readonly variantAdded = new Map<string, { seq: number; author: string }>();
+  /** records of variants the repair brings back (null: it had none); used instead of a new record when they reappear */
+  private readonly restoredAdded = new Map<string, { seq: number; author: string } | null>();
   /** awareness client ids of humans, the one whose state changed last at the end */
   private readonly humanClients: number[] = [];
   /** §6.1: counter of the comment event log, +1 per event */
@@ -138,7 +205,12 @@ export class HostedDoc {
     ydoc.getMap("comments").observeDeep((_events, tr) => this.scanComments(tr.origin));
     ydoc.getMap("suggestions").observeDeep((_events, tr) => this.scanComments(tr.origin));
     // observers run first, `pending` still holds the elements this transaction touched
+    for (const id of ydoc.getMap("screens").keys()) this.touchedScreens.add(id);
+    this.refreshShadows();
     ydoc.on("afterTransaction", () => {
+      // first the structure (screens without a variant, comments of gone variants), then what depends on it
+      this.repairScreens();
+      this.repairCommentsTracked();
       this.markStale();
       // an apply or dismiss that raced the `stale` above or another decision: put the real status back
       reconcileSuggestions(ydoc, "system");
@@ -147,27 +219,58 @@ export class HostedDoc {
         this.toReopen.clear();
         reopenCommentIds(ydoc, ids, "system");
       }
+      this.refreshShadows();
     });
     // Observers run before the "update" event of the same transaction: collect here, stamp there.
+    // A container that is new in a transaction (a copy) makes no events of its own: only its parent map
+    // reports the added key, so a copy is never recorded as an element add (spec 12, bulk ops).
     ydoc.getMap("screens").observeDeep((events, tr) => {
       this.pendingAuthor = this.authorOf(tr.origin);
       for (const ev of events) {
         const path = ev.path as Array<string | number>;
-        if (path[1] !== "variants" || path[3] !== "elements" || path.length < 4) continue;
-        const prefix = `${String(path[0])}/${String(path[2])}/`;
-        if (path.length === 4) {
-          (ev as Y.YMapEvent<unknown>).keys.forEach((change, k) => {
-            const key = prefix + k;
-            this.pending.set(key, mergeKind(this.pending.get(key), change.action));
+        const keys = (ev as Y.YMapEvent<unknown>).keys;
+        if (path.length === 0) {
+          keys.forEach((change, k) => {
+            this.touchedScreens.add(k);
+            if (change.action === "add") this.pendingAdded.push({ screen: k });
+            else if (change.action === "delete") this.pendingRemoved.push(`${k}/`);
           });
-        } else {
-          const key = prefix + String(path[4]);
-          this.pending.set(key, mergeKind(this.pending.get(key), "update"));
+        } else if (path.length === 2 && path[1] === "variants") {
+          const screen = String(path[0]);
+          this.touchedScreens.add(screen);
+          keys.forEach((change, k) => {
+            this.touchedVariants.add(`${screen}/${k}`);
+            if (change.action === "add") this.pendingAdded.push({ screen, variant: k });
+            else if (change.action === "delete") this.pendingRemoved.push(`${screen}/${k}/`);
+          });
+        } else if (path[1] === "variants" && path[3] === "elements" && path.length >= 4) {
+          this.touchedVariants.add(`${String(path[0])}/${String(path[2])}`);
+          this.noteElementEvent(`${String(path[0])}/${String(path[2])}/`, path.length === 4, path[4], keys);
+        } else if (path[1] === "variants" && path.length >= 3) {
+          this.touchedVariants.add(`${String(path[0])}/${String(path[2])}`);
+        } else if (path.length === 1) {
+          this.touchedScreens.add(String(path[0]));
+        }
+      }
+    });
+    // parts: same records, keys `@part:<partId>/@part/<id>`
+    ydoc.getMap("parts").observeDeep((events, tr) => {
+      this.pendingAuthor = this.authorOf(tr.origin);
+      for (const ev of events) {
+        const path = ev.path as Array<string | number>;
+        const keys = (ev as Y.YMapEvent<unknown>).keys;
+        if (path.length === 0) {
+          keys.forEach((change, k) => {
+            if (change.action === "delete") this.pendingRemoved.push(partPrefix(k));
+          });
+        } else if (path[1] === "elements") {
+          this.noteElementEvent(partPrefix(String(path[0])), path.length === 2, path[2], keys);
         }
       }
     });
     ydoc.on("update", () => {
       this.seq++;
+      this.applyStructure();
       for (const [key, kind] of this.pending) {
         const edit: ElementEdit = { seq: this.seq, author: this.pendingAuthor, kind };
         this.elementEdits.set(key, edit);
@@ -227,7 +330,12 @@ export class HostedDoc {
     });
   }
 
-  /** §6.1: compares comments and suggestions with the shadow; a non-LLM transaction makes events. */
+  /**
+   * §6.1: compares comments and suggestions with the shadow; a non-LLM transaction makes events.
+   * D87 structure changes make none: moving a comment to the main variant (deleted variant) changes only its
+   * screen/variant/elementIds, and a deleted screen or part sets its comments to `resolved`; neither is `new`,
+   * `reply` or `reopened`. A deleted container makes its pending suggestions `stale`, which is a `suggestion_stale` event.
+   */
   private scanComments(origin: unknown): void {
     const byLlm = isLlmOrigin(origin);
     for (const c of readComments(this.ydoc)) {
@@ -237,7 +345,8 @@ export class HostedDoc {
       // replies tracked by id, not counted: a concurrent reply can sort before the ones already seen
       const humanReply = !!prev && c.replies.some((r) => r.author.kind === "human" && !prev.replies.has(replyKey(r)));
       // a human reply on a comment that was resolved at the same moment: reopen it (D12); "reopened" follows
-      const reopen = humanReply && c.status === "resolved";
+      // (not when its screen or part is gone: a reply racing a delete must not reopen a comment that points to nowhere)
+      const reopen = humanReply && c.status === "resolved" && commentHomeExists(this.ydoc, c.screen);
       if (reopen) this.toReopen.add(c.id);
       if (byLlm || c.assignee !== "llm") continue;
       let kind: CommentEventKind | undefined;
@@ -336,14 +445,270 @@ export class HostedDoc {
     for (const wake of [...this.waiters]) wake();
   }
 
-  /** §6.1: a pending suggestion whose `before` elements this transaction changed becomes stale (origin `system`). */
+  /**
+   * Two people can delete the last variants of a screen at the same time (Pick, Discard all): the merge leaves a screen
+   * with no variant. The variants that transaction deleted come back from the plain shadow (same ids, same element ids,
+   * origin `system`, one transaction); main is the previous main when it is among them, else the first. Without a shadow the
+   * screen is removed, and when no screen is left the D66 default screen comes back. Comments follow in `repairComments`.
+   */
+  private repairScreens(): void {
+    const screens = this.ydoc.getMap<Y.Map<unknown>>("screens");
+    const empty = [...screens.entries()].filter(([, s]) => ((s.get("variants") as Y.Map<unknown> | undefined)?.size ?? 0) === 0).map(([id]) => id);
+    // two people deleting different screens at once can leave no screen at all
+    if (empty.length === 0 && screens.size > 0) return;
+    this.ydoc.transact(() => {
+      for (const id of empty) {
+        const screen = screens.get(id)!;
+        const shadows = this.variantShadowsOf(id);
+        if (shadows.length === 0) {
+          screens.delete(id);
+          continue;
+        }
+        let variants = screen.get("variants") as Y.Map<Y.Map<unknown>> | undefined;
+        if (!variants) {
+          variants = new Y.Map<Y.Map<unknown>>();
+          screen.set("variants", variants);
+        }
+        this.restoreVariants(variants, shadows);
+        screen.set("main", this.mainOf(this.mainShadow.get(id), shadows));
+      }
+      if (screens.size === 0) this.restoreLastDeletedScreens(screens);
+    }, "system");
+  }
+
+  /** The plain shadows of the variants of a screen, by (createdAt, id). */
+  private variantShadowsOf(screenId: string): Array<{ vid: string; key: string; s: VariantShadow }> {
+    return [...this.variantShadow.entries()]
+      .filter(([key]) => key.startsWith(`${screenId}/`))
+      .map(([key, s]) => ({ vid: key.slice(screenId.length + 1), key, s }))
+      .sort((a, b) => a.s.createdAt - b.s.createdAt || (a.vid < b.vid ? -1 : a.vid > b.vid ? 1 : 0));
+  }
+
+  private mainOf(prev: string | undefined, shadows: ReadonlyArray<{ vid: string }>): string {
+    return shadows.some((x) => x.vid === prev) ? prev! : shadows[0]!.vid;
+  }
+
+  private restoreVariants(variants: Y.Map<Y.Map<unknown>>, shadows: ReadonlyArray<{ vid: string; key: string; s: VariantShadow }>): void {
+    for (const { vid, key, s } of shadows) {
+      const v = new Y.Map<unknown>();
+      variants.set(vid, v);
+      v.set("name", s.name);
+      v.set("parent", s.parent);
+      v.set("createdAt", s.createdAt);
+      if (s.recommended) v.set("recommended", true);
+      const canvas = new Y.Map<unknown>();
+      v.set("canvas", canvas);
+      writeCanvas(canvas, s.canvas);
+      const elements = new Y.Map<Y.Map<unknown>>();
+      v.set("elements", elements);
+      for (const el of s.elements) elements.set(el.id, plainToElement(el));
+      this.restoredAdded.set(key, this.variantAdded.get(key) ?? null);
+    }
+  }
+
+  /**
+   * The doc has no screen left. The screens the last delete removed come back (ids, order, variants, main, element ids),
+   * the ones this very transaction deleted first; the D66 default screen only when there is nothing to bring back.
+   */
+  private restoreLastDeletedScreens(screens: Y.Map<Y.Map<unknown>>): void {
+    let gone: Array<{ id: string; meta: ScreenShadow; main: string | undefined; variants: DeletedScreen["variants"] }> = [...this.screenShadow]
+      .filter(([id]) => !screens.has(id))
+      .map(([id, meta]) => ({ id, meta, main: this.mainShadow.get(id), variants: this.variantShadowsOf(id) }))
+      .filter((d) => d.variants.length > 0);
+    if (gone.length === 0) {
+      const last = Math.max(0, ...[...this.deletedScreens.values()].map((d) => d.batch));
+      gone = [...this.deletedScreens]
+        .filter(([, d]) => d.batch === last)
+        .map(([id, d]) => ({ id, meta: { name: d.name, order: d.order }, main: d.main, variants: d.variants }));
+    }
+    if (gone.length === 0) {
+      addScreen(this.ydoc, { name: "Screen 1" });
+      return;
+    }
+    const comments = this.ydoc.getMap<Y.Map<unknown>>("comments");
+    for (const d of gone) {
+      const screen = new Y.Map<unknown>();
+      screens.set(d.id, screen);
+      screen.set("name", d.meta.name);
+      screen.set("order", d.meta.order);
+      screen.set("main", this.mainOf(d.main, d.variants));
+      const variants = new Y.Map<Y.Map<unknown>>();
+      screen.set("variants", variants);
+      this.restoreVariants(variants, d.variants);
+      // comments only the repair resolved are open again; the ones a person resolved stay resolved
+      for (const [cid, sid] of [...this.repairResolved]) {
+        if (sid !== d.id) continue;
+        this.repairResolved.delete(cid);
+        const m = comments.get(cid);
+        if (m?.get("status") === "resolved") {
+          m.set("status", "open");
+          m.set("updatedAt", Date.now());
+        }
+      }
+    }
+  }
+
+  /** `repairComments`, remembering which comments it resolved (their screen or part was gone). */
+  private repairCommentsTracked(): void {
+    const comments = this.ydoc.getMap<Y.Map<unknown>>("comments");
+    const open = [...comments].filter(([, m]) => m.get("status") !== "resolved").map(([id, m]) => [id, String(m.get("screen"))] as const);
+    if (!repairComments(this.ydoc, "system")) return;
+    for (const [id, screen] of open) if (comments.get(id)?.get("status") === "resolved") this.repairResolved.set(id, screen);
+  }
+
+  private snapshotVariant(variant: Y.Map<unknown>): VariantShadow {
+    return {
+      name: String(variant.get("name") ?? ""),
+      parent: String(variant.get("parent") ?? ""),
+      createdAt: (variant.get("createdAt") as number | undefined) ?? 0,
+      recommended: variant.get("recommended") === true,
+      canvas: readCanvas((variant.get("canvas") as Y.Map<unknown> | undefined) ?? new Y.Map<unknown>()),
+      elements: [...getVariantElements(variant).values()].map(elementToPlain),
+    };
+  }
+
+  /** Brings the plain shadows up to date for what the transaction touched (and forgets the variants and screens it removed). */
+  private refreshShadows(): void {
+    const screens = this.ydoc.getMap<Y.Map<unknown>>("screens");
+    const touchedVariants = this.touchedVariants;
+    const touchedScreens = this.touchedScreens;
+    this.touchedVariants = new Set();
+    this.touchedScreens = new Set();
+    // screens this transaction deleted: keep their plain copy (the last delete is what the repair brings back)
+    let batch: number | undefined;
+    for (const id of touchedScreens) {
+      if (screens.has(id)) {
+        this.deletedScreens.delete(id);
+        continue;
+      }
+      const meta = this.screenShadow.get(id);
+      const shadows = this.variantShadowsOf(id);
+      if (!meta || shadows.length === 0) continue;
+      batch ??= ++this.deleteBatch;
+      this.deletedScreens.set(id, { ...meta, batch, main: this.mainShadow.get(id), variants: shadows });
+    }
+    if (batch !== undefined) for (const [id, d] of this.deletedScreens) if (d.batch < batch) this.deletedScreens.delete(id);
+    for (const key of touchedVariants) {
+      const [s, v] = key.split("/") as [string, string];
+      const variant = getVariant(this.ydoc, s, v);
+      if (variant && screens.has(s)) this.variantShadow.set(key, this.snapshotVariant(variant));
+      else this.variantShadow.delete(key);
+    }
+    for (const id of touchedScreens) {
+      const screen = screens.get(id);
+      const variants = screen?.get("variants") as Y.Map<Y.Map<unknown>> | undefined;
+      for (const key of [...this.variantShadow.keys()]) {
+        if (key.startsWith(`${id}/`) && !variants?.has(key.slice(id.length + 1))) this.variantShadow.delete(key);
+      }
+      if (!screen) {
+        this.screenShadow.delete(id);
+        this.mainShadow.delete(id);
+        continue;
+      }
+      this.screenShadow.set(id, { name: String(screen.get("name") ?? ""), order: String(screen.get("order") ?? "") });
+      if (!variants) {
+        this.mainShadow.delete(id);
+        continue;
+      }
+      for (const [vid, v] of variants) if (!this.variantShadow.has(`${id}/${vid}`)) this.variantShadow.set(`${id}/${vid}`, this.snapshotVariant(v));
+      // a screen without a variant keeps its last main (the repair needs it)
+      const main = effectiveMain(screen);
+      if (main !== undefined) this.mainShadow.set(id, main);
+    }
+  }
+
+  /** An element event of one container: `mapLevel` = the event is on the elements map itself (keys added/removed). */
+  private noteElementEvent(prefix: string, mapLevel: boolean, elementId: string | number | undefined, keys: Y.YMapEvent<unknown>["keys"]): void {
+    if (mapLevel) {
+      keys.forEach((change, k) => {
+        const key = prefix + k;
+        this.pending.set(key, mergeKind(this.pending.get(key), change.action));
+      });
+    } else {
+      const key = prefix + String(elementId);
+      this.pending.set(key, mergeKind(this.pending.get(key), "update"));
+    }
+  }
+
+  /**
+   * Structure changes of the transaction that just ended (spec 12): a copied container gets the records of its source
+   * (a human edit before the copy must still reject a stale LLM op on the copy); a removed container loses its records.
+   */
+  private applyStructure(): void {
+    const added = this.pendingAdded;
+    const removed = this.pendingRemoved;
+    this.pendingAdded = [];
+    this.pendingRemoved = [];
+    if (added.length === 0 && removed.length === 0) return;
+    const screens = this.ydoc.getMap<Y.Map<unknown>>("screens");
+    // a copy names its source in `copyOf` ("<screen>/<variant>"); only that is used
+    const containers = new Map<string, { screen: string; variant: string; copyOf: string | undefined }>();
+    for (const a of added) {
+      const variants = screens.get(a.screen)?.get("variants") as Y.Map<Y.Map<unknown>> | undefined;
+      if (!variants) continue;
+      for (const [vid, v] of variants) {
+        if (a.variant !== undefined && a.variant !== vid) continue;
+        const copyOf = v.get("copyOf");
+        containers.set(`${a.screen}/${vid}`, { screen: a.screen, variant: vid, copyOf: typeof copyOf === "string" ? copyOf : undefined });
+      }
+    }
+    for (const c of containers.values()) {
+      const key = `${c.screen}/${c.variant}`;
+      if (this.restoredAdded.has(key)) {
+        // a variant the repair brought back: it keeps the record it had (or none), and is not a human edit
+        const was = this.restoredAdded.get(key);
+        this.restoredAdded.delete(key);
+        if (was) this.variantAdded.set(key, was);
+      } else {
+        this.variantAdded.set(key, { seq: this.seq, author: this.pendingAuthor });
+      }
+      const elements = this.elementsOf(c.screen, c.variant);
+      if (!elements) continue;
+      const dst = `${c.screen}/${c.variant}/`;
+      const src = c.copyOf === undefined ? undefined : `${c.copyOf}/`;
+      if (src !== undefined && src !== dst) this.copyRecords(src, dst);
+      elements.forEach((m, id) => this.plain.set(dst + id, elementToPlain(m)));
+    }
+    for (const prefix of removed) this.dropRecords(prefix);
+  }
+
+  private copyRecords(src: string, dst: string): void {
+    for (const map of [this.elementEdits, this.humanEdits]) {
+      for (const [k, v] of [...map]) if (k.startsWith(src) && !map.has(dst + k.slice(src.length))) map.set(dst + k.slice(src.length), v);
+    }
+    for (const [k, v] of [...this.humanDeleted]) {
+      const to = dst + k.slice(src.length);
+      if (!k.startsWith(src) || this.humanDeleted.has(to)) continue;
+      this.humanDeleted.set(to, v);
+      this.humanDeleteKeys.add(to);
+    }
+  }
+
+  private dropRecords(prefix: string): void {
+    for (const map of [this.elementEdits, this.humanEdits, this.plain, this.humanDeleted, this.pending] as Array<Map<string, unknown>>) {
+      for (const k of [...map.keys()]) if (k.startsWith(prefix)) map.delete(k);
+    }
+    for (const k of [...this.humanDeleteKeys]) if (k.startsWith(prefix)) this.humanDeleteKeys.delete(k);
+    for (const k of [...this.variantAdded.keys()]) if (`${k}/`.startsWith(prefix)) this.variantAdded.delete(k);
+  }
+
+  /** Of the variants of `screenId` named by `variantIds`, those a human added after `base` (the LLM never saw them). */
+  humanVariantsAddedSince(screenId: string, variantIds: readonly string[], base: number): string[] {
+    return variantIds.filter((id) => {
+      const added = this.variantAdded.get(`${screenId}/${id}`);
+      return added !== undefined && added.seq > base && isHumanAuthor(added.author);
+    });
+  }
+
+  /** §6.1: a pending suggestion whose `before` elements this transaction changed, or whose container it removed, becomes stale (origin `system`). */
   private markStale(): void {
-    if (this.pending.size === 0) return;
+    const removed = this.pendingRemoved.length > 0;
+    if (this.pending.size === 0 && !removed) return;
     const stale = readSuggestions(this.ydoc).filter(
       (s) =>
         s.status === "pending" &&
-        Object.keys(s.before).some((id) => this.pending.has(`${s.screen}/${s.variant}/${id}`)) &&
-        isSuggestionStale(this.ydoc, s),
+        ((removed && !getVariant(this.ydoc, s.screen, s.variant)) ||
+          (Object.keys(s.before).some((id) => this.pending.has(`${s.screen}/${s.variant}/${id}`)) && isSuggestionStale(this.ydoc, s))),
     );
     if (stale.length === 0) return;
     const map = this.ydoc.getMap<Y.Map<unknown>>("suggestions");
@@ -362,6 +727,26 @@ export class HostedDoc {
     const prefix = `${screenId}/${variantId}/`;
     const out: Array<{ element: Element; edit: ElementEdit }> = [];
     for (const [key, d] of this.humanDeleted) if (key.startsWith(prefix) && d.edit.seq > base) out.push(d);
+    return out;
+  }
+
+  /** D11: human changes (also deletes) after `base` to the elements under a key prefix: `<screen>/` or `<screen>/<variant>/`. */
+  humanEditsUnder(prefix: string, base: number): Array<{ key: string; edit: ElementEdit }> {
+    const out: Array<{ key: string; edit: ElementEdit }> = [];
+    for (const [key, edit] of this.humanEdits) if (key.startsWith(prefix) && edit.seq > base) out.push({ key, edit });
+    return out;
+  }
+
+  /** D11: human changes after `base` to the part instances of `partId` on screens (present or deleted by a human). */
+  humanEditsOnInstances(partId: string, base: number): Array<{ key: string; edit: ElementEdit }> {
+    const out: Array<{ key: string; edit: ElementEdit }> = [];
+    for (const [key, edit] of this.humanEdits) {
+      if (edit.seq <= base || key.startsWith("@part:")) continue;
+      const [s, v, id] = key.split("/") as [string, string, string];
+      const m = this.elementsOf(s, v)?.get(id);
+      const el = m ? elementToPlain(m) : this.humanDeleted.get(key)?.element;
+      if (el?.type === PART_TYPE && el.props.partId === partId) out.push({ key, edit });
+    }
     return out;
   }
 

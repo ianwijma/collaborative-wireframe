@@ -1,8 +1,21 @@
 import * as Y from "yjs";
 import type { DocHost, HostedDoc } from "../server/host.js";
-import { elementToPlain, getVariantCanvas, getVariantElements, listElements } from "../model/doc.js";
+import { PART_TYPE } from "../catalog/catalog.js";
+import { canvasSize } from "../catalog/docking.js";
+import {
+  PART_VARIANT,
+  effectiveMain,
+  elementToPlain,
+  getVariant,
+  getVariantCanvas,
+  getVariantElements,
+  listElements,
+  parsePartContainer,
+  partContainerId,
+} from "../model/doc.js";
+import { listScreens } from "../model/structure.js";
 import type { Canvas, Element } from "../model/types.js";
-import { generateWf, type GeneratedWf } from "../wf/generate.js";
+import { generateFor, type GeneratedWf } from "../wf/generate.js";
 import { diagnosticsWithElementIds, type DiagnosticWithElement } from "../wf/apply.js";
 
 export interface ToolContext {
@@ -34,20 +47,31 @@ export interface Target {
   screenId: string;
   variantId: string;
   variant: Y.Map<unknown>;
+  /** set when the target is a part (`screenId` is then `@part:<partId>`, `variantId` `@part`) */
+  partId?: string;
 }
 
 /**
  * The element id inside `t` for a ref: a bare id, or an exposed id `<screen>/<variant>/<id>` whose
  * screen and variant must be those of `t` (an id never resolves in another screen/variant).
+ * An inlined part element (`<partId>:<id>`) is read-only on a screen: it is refused with a pointer to the part.
  * Throws an Error with a message for the LLM.
  */
 export function localId(t: Pick<Target, "screenId" | "variantId">, ref: string): string {
-  if (!ref.includes("/")) return ref;
-  const parts = ref.split("/");
-  const [screen, variant, id] = parts;
-  if (parts.length !== 3 || !id) throw new Error(`bad element id "${ref}": expected "<screen>/<variant>/<id>"`);
-  if (screen !== t.screenId || variant !== t.variantId) {
-    throw new Error(`element id "${ref}" belongs to ${screen}/${variant}, not ${t.screenId}/${t.variantId}`);
+  let id = ref;
+  if (ref.includes("/")) {
+    const parts = ref.split("/");
+    const [screen, variant, last] = parts;
+    if (parts.length !== 3 || !last) throw new Error(`bad element id "${ref}": expected "<screen>/<variant>/<id>"`);
+    if (screen !== t.screenId || variant !== t.variantId) {
+      throw new Error(`element id "${ref}" belongs to ${screen}/${variant}, not ${t.screenId}/${t.variantId}`);
+    }
+    id = last;
+  }
+  const colon = id.indexOf(":");
+  if (colon > 0) {
+    const partId = id.slice(0, colon);
+    throw new Error(`element "${ref}" belongs to part ${partId}; it is read-only here. Edit it with part: ${partId}`);
   }
   return id;
 }
@@ -118,13 +142,46 @@ export function exposeId(t: Pick<Target, "screenId" | "variantId">, id: string):
   return `${t.screenId}/${t.variantId}/${id}`;
 }
 
+/** Screen id of a screen id or name; without a ref: the first screen by `order`. Throws an Error with a message for the LLM. */
+export function resolveScreenId(doc: HostedDoc, ref?: string): string {
+  const screens = doc.ydoc.getMap<Y.Map<unknown>>("screens");
+  let screenId: string | undefined;
+  if (ref === undefined || ref === "") {
+    // the board's order (code units, ties by id), not localeCompare
+    screenId = listScreens(doc.ydoc)[0]?.id;
+  } else if (screens.has(ref)) {
+    screenId = ref;
+  } else {
+    const want = ref.toLowerCase();
+    screenId = [...screens.entries()].find(([, s]) => String(s.get("name")).toLowerCase() === want)?.[0];
+  }
+  if (!screenId) {
+    const known = [...screens.entries()].map(([id, s]) => `${id} (${String(s.get("name"))})`).join(", ");
+    throw new Error(`unknown screen "${ref ?? ""}"; known: ${known || "none"}`);
+  }
+  return screenId;
+}
+
+/** Part id of a part id or name (case-insensitive). Throws an Error with a message for the LLM. */
+export function resolvePartId(doc: HostedDoc, ref: string): string {
+  const parts = doc.ydoc.getMap<Y.Map<unknown>>("parts");
+  const bare = parsePartContainer(ref) ?? ref;
+  if (parts.has(bare)) return bare;
+  const want = bare.toLowerCase();
+  const byName = [...parts.entries()].filter(([, p]) => String(p.get("name")).toLowerCase() === want);
+  if (byName.length === 1) return byName[0]![0];
+  const known = [...parts.entries()].map(([id, p]) => `${id} (${String(p.get("name"))})`).join(", ");
+  if (byName.length > 1) throw new Error(`part name "${ref}" is not unique; use the id: ${byName.map(([id]) => id).join(", ")}`);
+  throw new Error(`unknown part "${ref}"; known: ${known || "none"}`);
+}
+
 /**
  * Screen and variant of a tool call. `screen` is a screen id, a screen name, or an exposed id prefix
  * (`<screen>` or `<screen>/<variant>`). Without `screen`: the first screen by `order`. Without
- * `variant`: the screen's main variant. Throws an Error with a message for the LLM.
+ * `variant`: the screen's main variant. `part` (id or name) addresses a part and excludes `screen`/`variant`;
+ * `screen: "@part:<id>"` does too. Throws an Error with a message for the LLM.
  */
-export function resolveTarget(doc: HostedDoc, screen?: string, variant?: string): Target {
-  const screens = doc.ydoc.getMap<Y.Map<unknown>>("screens");
+export function resolveTarget(doc: HostedDoc, screen?: string, variant?: string, part?: string): Target {
   let screenRef = screen;
   let variantRef = variant;
   if (screenRef !== undefined && screenRef.includes("/")) {
@@ -132,24 +189,25 @@ export function resolveTarget(doc: HostedDoc, screen?: string, variant?: string)
     screenRef = s;
     variantRef ??= v || undefined;
   }
-  let screenId: string | undefined;
-  if (screenRef === undefined || screenRef === "") {
-    const sorted = [...screens.entries()].sort((a, b) => String(a[1].get("order")).localeCompare(String(b[1].get("order"))));
-    screenId = sorted[0]?.[0];
-  } else if (screens.has(screenRef)) {
-    screenId = screenRef;
-  } else {
-    const want = screenRef.toLowerCase();
-    screenId = [...screens.entries()].find(([, s]) => String(s.get("name")).toLowerCase() === want)?.[0];
+  if (part !== undefined && part !== "") {
+    if (screen !== undefined || variant !== undefined) throw new Error("`part` cannot be combined with `screen` or `variant`");
+    screenRef = partContainerId(resolvePartId(doc, part));
+    variantRef = undefined;
   }
-  const screenMap = screenId ? screens.get(screenId) : undefined;
-  if (!screenId || !screenMap) {
-    const known = [...screens.entries()].map(([id, s]) => `${id} (${String(s.get("name"))})`).join(", ");
-    throw new Error(`unknown screen "${screen ?? ""}"; known: ${known || "none"}`);
+  if (screenRef !== undefined && parsePartContainer(screenRef) !== undefined) {
+    if (variantRef !== undefined && variantRef !== "" && variantRef !== PART_VARIANT) {
+      throw new Error(`a part has no variants (got variant "${variantRef}")`);
+    }
+    const partId = resolvePartId(doc, screenRef);
+    const partMap = getVariant(doc.ydoc, partContainerId(partId), PART_VARIANT)!;
+    return { doc, screenId: partContainerId(partId), variantId: PART_VARIANT, variant: partMap, partId };
   }
+  const screens = doc.ydoc.getMap<Y.Map<unknown>>("screens");
+  const screenId = resolveScreenId(doc, screenRef);
+  const screenMap = screens.get(screenId)!;
   const variants = screenMap.get("variants") as Y.Map<Y.Map<unknown>>;
   let variantId: string | undefined;
-  if (variantRef === undefined || variantRef === "") variantId = screenMap.get("main") as string | undefined;
+  if (variantRef === undefined || variantRef === "") variantId = effectiveMain(screenMap);
   else if (variants.has(variantRef)) variantId = variantRef;
   else {
     const want = variantRef.toLowerCase();
@@ -165,16 +223,81 @@ export function resolveTarget(doc: HostedDoc, screen?: string, variant?: string)
 
 export { rectOf, type Rect } from "../model/rect.js";
 
+/** An element of a part as written into a screen: moved by the instance, on the instance's layer (read-only). */
+export interface InlinedElement {
+  /** `<partId>:<id>` */
+  id: string;
+  partId: string;
+  instanceId: string;
+  /** the element as the generator writes it (translated, instance layer) */
+  element: Element;
+}
+
 export interface Snapshot {
   canvas: Canvas;
+  /** the container's own elements, part instances included */
   elements: Element[];
+  /** `.wf` with part instances flattened */
   generated: GeneratedWf;
+  /** part instances among `elements` */
+  instances: Element[];
+  /** elements inlined from parts, in paint order */
+  inlined: InlinedElement[];
+  /** instances whose part is gone (they write nothing) */
+  missingParts: Element[];
 }
 
 export function snapshot(t: Target): Snapshot {
   const canvas = getVariantCanvas(t.variant);
-  const elements = listElements(getVariantElements(t.variant));
-  return { canvas, elements, generated: generateWf({ canvas, elements }) };
+  const parts = t.doc.ydoc.getMap<Y.Map<unknown>>("parts");
+  // an instance has the size of its part as it is now; the stored w/h is only the fallback when the part is gone
+  const elements = listElements(getVariantElements(t.variant)).map((e) => {
+    const part = e.type === PART_TYPE ? parts.get(String(e.props.partId)) : undefined;
+    return part ? { ...e, ...canvasSize(getVariantCanvas(part)) } : e;
+  });
+  const instances = elements.filter((e) => e.type === PART_TYPE);
+  const inlined: InlinedElement[] = [];
+  const missingParts: Element[] = [];
+  for (const inst of instances) {
+    const partId = typeof inst.props.partId === "string" ? inst.props.partId : "";
+    const part = parts.get(partId);
+    if (!part) {
+      missingParts.push(inst);
+      continue;
+    }
+    for (const pe of listElements(getVariantElements(part))) {
+      if (pe.type === PART_TYPE) continue;
+      inlined.push({ id: `${partId}:${pe.id}`, partId, instanceId: inst.id, element: { ...pe, x: pe.x + inst.x, y: pe.y + inst.y, layer: inst.layer } });
+    }
+  }
+  return { canvas, elements, generated: generateFor(t.doc.ydoc, t.screenId, t.variantId), instances, inlined, missingParts };
+}
+
+/**
+ * D11 for structure (OQ-62): the human edits after `base` to the elements under `prefix` (`<screen>/` or
+ * `<screen>/<variant>/`); a part also counts its instances. Throws a HumanEditedError when there are any.
+ */
+export function rejectIfHumanEdited(doc: HostedDoc, base: number, scopes: { prefixes: string[]; partIds?: string[] }): void {
+  const edits = humanEditsIn(doc, base, scopes);
+  if (edits.length > 0) throw new HumanEditedError(edits);
+}
+
+/** The human changes after `base` under the key prefixes, and to the instances of the parts (see rejectIfHumanEdited). */
+export function humanEditsIn(doc: HostedDoc, base: number, scopes: { prefixes: string[]; partIds?: string[] }): HumanEdit[] {
+  const hits = [
+    ...scopes.prefixes.flatMap((p) => doc.humanEditsUnder(p, base)),
+    ...(scopes.partIds ?? []).flatMap((id) => doc.humanEditsOnInstances(id, base)),
+  ];
+  const seen = new Set<string>();
+  const edits: HumanEdit[] = [];
+  for (const { key, edit } of hits) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const [s, v, id] = key.split("/") as [string, string, string];
+    const m = getVariant(doc.ydoc, s, v) && getVariantElements(getVariant(doc.ydoc, s, v)!).get(id);
+    edits.push({ id: key, current: m ? elementToPlain(m) : null, editedBy: edit.author, seq: edit.seq, kind: edit.kind });
+  }
+  return edits;
 }
 
 /** D55: IW diagnostics of the generated text, with the exposed id of the element on each line. */
@@ -182,5 +305,6 @@ export function exposedDiagnostics(t: Target, snap: Snapshot): DiagnosticWithEle
   return diagnosticsWithElementIds(snap.generated.text, snap.generated.lines).map((d) => ({
     ...d,
     elementId: d.elementId === null ? null : exposeId(t, d.elementId),
+    ...(d.instanceId !== undefined ? { instanceId: exposeId(t, d.instanceId) } : {}),
   }));
 }

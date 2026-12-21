@@ -14,7 +14,10 @@ import { editElements, editElementsDescription, editElementsShape } from "./tool
 import { getContext, getContextDescription, getContextShape } from "./tools/get-context.js";
 import { listElementTypesDescription, listElementTypesShape, listTypes } from "./tools/list-types.js";
 import { openCanvas, openCanvasDescription, openCanvasShape } from "./tools/open-canvas.js";
-import { readCanvas, readCanvasDescription, readCanvasShape } from "./tools/read-canvas.js";
+import { manageParts, managePartsDescription, managePartsShape } from "./tools/manage-parts.js";
+import { manageScreens, manageScreensDescription, manageScreensShape } from "./tools/manage-screens.js";
+import { manageVariants, manageVariantsDescription, manageVariantsShape } from "./tools/manage-variants.js";
+import { readCanvasDescription, readCanvasShape, readCanvasTool } from "./tools/read-canvas.js";
 import { setStatus, setStatusDescription, setStatusShape } from "./tools/set-status.js";
 import { writeWf, writeWfDescription, writeWfShape } from "./tools/write-wf.js";
 
@@ -114,7 +117,22 @@ export function createMcpServer(ctx: ToolContext): McpServer {
   server.registerTool(
     "read_canvas",
     { description: readCanvasDescription, inputSchema: readCanvasShape },
-    (args) => wrap(() => readCanvas(ctx, args)),
+    (args) => wrap(() => readCanvasTool(ctx, args)),
+  );
+  server.registerTool(
+    "manage_screens",
+    { description: manageScreensDescription, inputSchema: manageScreensShape },
+    (args) => wrap(() => manageScreens(ctx, args)),
+  );
+  server.registerTool(
+    "manage_variants",
+    { description: manageVariantsDescription, inputSchema: manageVariantsShape },
+    (args) => wrap(() => manageVariants(ctx, args)),
+  );
+  server.registerTool(
+    "manage_parts",
+    { description: managePartsDescription, inputSchema: managePartsShape },
+    (args) => wrap(() => manageParts(ctx, args)),
   );
   server.registerTool(
     "get_context",

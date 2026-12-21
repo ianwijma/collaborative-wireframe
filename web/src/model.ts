@@ -3,64 +3,148 @@ import * as Y from "yjs";
 import { canvasSize, defaultSpot } from "../../src/catalog/docking";
 import { estimateTextSize, getEntry } from "../../src/catalog/catalog";
 import {
+  PART_VARIANT,
   elementToPlain,
   getVariant,
   getVariantCanvas,
   getVariantElements,
   listElements,
   newElementId,
+  parsePartContainer,
+  partContainerId,
   plainToElement,
   type YElement,
   type YElements,
 } from "../../src/model/doc";
 import { orderAbove, orderTop } from "../../src/model/order";
+import { addPartInstance, listParts, listScreens, type PartInfo, type ScreenInfo } from "../../src/model/structure";
 import type { Canvas, Element } from "../../src/model/types";
 import { GRID, placeCentred, type Point, type RectWrite } from "./geometry";
 
 export interface View {
+  /** a normal screen id, or `@part:<id>` when a part is being edited */
   screenId: string;
+  /** a variant id, or `@part` */
   variantId: string;
+  /** screen name, or the part name when `partId` is set */
   screenName: string;
+  variantName: string;
+  /** set when the view is a part (screenId/variantId are the sentinels) */
+  partId?: string;
   canvas: Canvas;
   size: { w: number; h: number };
   /** paint order, ascending */
   elements: Element[];
   seed: number | undefined;
+  screens: ScreenInfo[];
+  parts: PartInfo[];
+  /** every part's canvas and elements, for flattening part instances when generating `.wf` */
+  partsMap: ReadonlyMap<string, { canvas: Canvas; elements: Element[] }>;
 }
 
-/** A screen/variant to show instead of the default one. */
+export type ViewMode = "edit" | "board" | "variants";
+
+/** A screen/variant (or part, with the sentinel ids) to show instead of the default one, and the app mode. */
 export interface ViewWant {
   screen: string;
   variant: string;
+  mode?: ViewMode;
 }
 
-/** The wanted screen/variant when it exists, else the first screen by `order` and its main variant (spec 4). */
+/** Want of a screen's variant; of a part when `screen` is a part container id. */
+export function wantOf(screen: string, variant: string, mode: ViewMode = "edit"): ViewWant {
+  return { screen, variant, mode };
+}
+
+/** Want that edits a part in its own canvas. */
+export function partWant(partId: string): ViewWant {
+  return { screen: partContainerId(partId), variant: PART_VARIANT, mode: "edit" };
+}
+
+function readPartsMap(doc: Y.Doc): Map<string, { canvas: Canvas; elements: Element[] }> {
+  const out = new Map<string, { canvas: Canvas; elements: Element[] }>();
+  for (const [id, p] of doc.getMap<Y.Map<unknown>>("parts")) {
+    if (p.get("canvas") && p.get("elements")) out.set(id, { canvas: getVariantCanvas(p), elements: listElements(getVariantElements(p)) });
+  }
+  return out;
+}
+
+/** The wanted screen/variant (or part) when it exists, else the first screen by `order` and its main variant (spec 4). */
 export function readView(doc: Y.Doc, want?: ViewWant | null): View | undefined {
-  const screens = doc.getMap<Y.Map<unknown>>("screens");
-  const wanted = want && getVariant(doc, want.screen, want.variant) ? screens.get(want.screen) : undefined;
-  const first = wanted
-    ? ([want!.screen, wanted] as const)
-    : [...screens.entries()].sort(([ai, a], [bi, b]) => {
-        const ao = String(a.get("order") ?? "");
-        const bo = String(b.get("order") ?? "");
-        return ao < bo ? -1 : ao > bo ? 1 : ai < bi ? -1 : ai > bi ? 1 : 0;
-      })[0];
-  if (!first) return undefined;
-  const [screenId, screen] = first;
-  const variantId = wanted ? want!.variant : screen.get("main");
-  const variant = getVariant(doc, screenId, typeof variantId === "string" ? variantId : undefined);
-  if (typeof variantId !== "string" || !variant?.get("canvas") || !variant.get("elements")) return undefined;
+  const screens = listScreens(doc);
+  let screenId: string | undefined;
+  let variantId: string | undefined;
+  let screenName = "";
+  let variantName = "";
+  let partId: string | undefined;
+  const wanted = want ? getVariant(doc, want.screen, want.variant) : undefined;
+  if (want && wanted) {
+    screenId = want.screen;
+    variantId = want.variant;
+    partId = parsePartContainer(want.screen);
+    if (partId !== undefined) {
+      screenName = String(doc.getMap<Y.Map<unknown>>("parts").get(partId)?.get("name") ?? "");
+    } else {
+      const s = screens.find((x) => x.id === want.screen);
+      screenName = s?.name ?? "";
+      variantName = s?.variants.find((v) => v.id === want.variant)?.name ?? "";
+    }
+  } else {
+    // the wanted variant is gone (deleted, picked away): stay on its screen's main; the first screen only when the screen is gone too
+    const first = (want ? screens.find((s) => s.id === want.screen) : undefined) ?? screens[0];
+    if (!first) return undefined;
+    screenId = first.id;
+    variantId = first.main;
+    screenName = first.name;
+    variantName = first.variants.find((v) => v.id === first.main)?.name ?? "";
+  }
+  const variant = getVariant(doc, screenId, variantId);
+  if (!variantId || !variant?.get("canvas") || !variant.get("elements")) return undefined;
   const canvas = getVariantCanvas(variant);
   const seed = doc.getMap("meta").get("seed");
-  return {
+  const partsMap = readPartsMap(doc);
+  // a part instance has the size its part has now; the stored w/h is only the fallback when the part is gone
+  const elements = listElements(getVariantElements(variant)).map((e) => {
+    const part = e.type === "part" ? partsMap.get(String(e.props.partId)) : undefined;
+    return part ? { ...e, ...canvasSize(part.canvas) } : e;
+  });
+  const view: View = {
     screenId,
     variantId,
-    screenName: String(screen.get("name") ?? ""),
+    screenName,
+    variantName,
     canvas,
     size: canvasSize(canvas),
-    elements: listElements(getVariantElements(variant)),
+    elements,
     seed: typeof seed === "number" ? seed : undefined,
+    screens,
+    parts: listParts(doc),
+    partsMap,
   };
+  if (partId !== undefined) view.partId = partId;
+  return view;
+}
+
+/** Counter that goes up (at most once per frame) on every change of the doc; lets a component re-read the doc. */
+export function useDocTick(doc: Y.Doc | undefined): number {
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!doc) return;
+    let frame = 0;
+    const schedule = () => {
+      if (!frame)
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          setTick((n) => n + 1);
+        });
+    };
+    doc.on("update", schedule);
+    return () => {
+      doc.off("update", schedule);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [doc]);
+  return tick;
 }
 
 /** The view, re-read (at most once per frame) on every change of the doc. */
@@ -211,6 +295,21 @@ export function addElement(t: Target, type: string, centre: Point, aboveId?: str
   }
   tx(t, (m) => m.set(id, plainToElement(el)));
   return id;
+}
+
+/** Adds an instance of a part (centred on `centre`, snapped, inside the canvas; just above `aboveId` when it exists). */
+export function addPart(t: Target, partId: string, centre: Point, aboveId?: string): string | undefined {
+  const part = getVariant(t.doc, partContainerId(partId), PART_VARIANT);
+  const variant = getVariant(t.doc, t.screenId, t.variantId);
+  if (!part || !variant || parsePartContainer(t.screenId) !== undefined) return undefined;
+  const size = canvasSize(getVariantCanvas(part));
+  const at = placeCentred(centre, size, canvasSize(getVariantCanvas(variant)));
+  const above = aboveId && getVariantElements(variant).has(aboveId) ? aboveId : undefined;
+  try {
+    return addPartInstance(t.doc, t.screenId, t.variantId, partId, above ? { ...at, aboveId: above } : at, `human:${t.userId}`);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Writes only the given fields that differ from the element (R3): a move writes x,y, a resize w,h. */

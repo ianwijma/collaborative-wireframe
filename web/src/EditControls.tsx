@@ -25,6 +25,8 @@ export interface EditActions {
   duplicate(): void;
   layer(dir: "up" | "down"): void;
   remove(): void;
+  /** set when the selection is a part instance: its part's name and a way to open the part */
+  part?: { name: string; open(): void };
 }
 
 const svg = (d: ReactNode) => (

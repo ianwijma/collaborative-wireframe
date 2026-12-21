@@ -8,6 +8,8 @@ export const LISTEN_LOOP =
 
 export const SERVER_INSTRUCTIONS =
   "cw is a shared wireframe canvas. Open it with open_canvas, then read and edit it with read_canvas, edit_elements and write_wf. " +
+  "A canvas has screens; a screen can have variants (alternative versions, one is main) and can use shared parts (a header drawn once, placed on many screens). " +
+  "manage_screens, manage_variants and manage_parts add, copy, rename and delete them; pass `part` to read_canvas, edit_elements, write_wf and suggest to work on a part. get_context lists the screens and parts. " +
   `People mark areas of the canvas with comments for you. ${LISTEN_LOOP}`;
 
 export const LISTEN_PROMPT = `Listen for canvas comments and work on them.\n\n${LISTEN_LOOP}\n\nStart now: call open_canvas if no canvas is open yet, then wait_for_comments.`;

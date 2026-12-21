@@ -92,6 +92,8 @@ export function SuggestionCard({ items, act, onAck }: { items: SuggestionPlain[]
 
 export interface ThreadsProps {
   threads: CommentPlain[];
+  /** D87: threads whose screen or part was deleted -> the note to show ("Screen deleted"); read-only */
+  gone: ReadonlyMap<string, string>;
   pins: Map<string, number>;
   orphaned: Set<string>;
   suggestions: SuggestionPlain[];
@@ -115,13 +117,14 @@ function Pin({ c, n }: { c: CommentPlain; n: number | undefined }) {
   );
 }
 
-function Row({ c, n, onSelect }: { c: CommentPlain; n: number | undefined; onSelect: (id: string) => void }) {
+function Row({ c, n, note, onSelect }: { c: CommentPlain; n: number | undefined; note?: string | undefined; onSelect: (id: string) => void }) {
   return (
     <li>
       <button type="button" className={`trow${c.status === "resolved" ? " resolved" : ""}`} onClick={() => onSelect(c.id)}>
         <span className="dot-s" style={{ color: STATUS_COLOR[c.status] }} aria-hidden="true" />
         <span className="trow-text">
           {n} - {firstLine(c.body)}
+          {note && <small className="muted"> ({note})</small>}
         </span>
         <Chevron />
       </button>
@@ -146,7 +149,7 @@ function ThreadList({ p }: { p: ThreadsProps }) {
       {p.showResolved && done.length > 0 && (
         <ul className="tlist">
           {done.map((c) => (
-            <Row key={c.id} c={c} n={p.pins.get(c.id)} onSelect={p.onSelect} />
+            <Row key={c.id} c={c} n={p.pins.get(c.id)} note={p.gone.get(c.id)} onSelect={p.onSelect} />
           ))}
         </ul>
       )}
@@ -165,6 +168,7 @@ function ShowResolved({ p, count }: { p: ThreadsProps; count: number }) {
 
 function Thread({ c, p }: { c: CommentPlain; p: ThreadsProps }) {
   const [reply, setReply] = useState("");
+  const goneNote = p.gone.get(c.id);
   const linked = p.suggestions.filter((s) => s.commentId === c.id);
   const others = p.threads.filter((o) => o.id !== c.id && o.status !== "resolved");
   const done = p.threads.filter((o) => o.status === "resolved").length;
@@ -183,13 +187,19 @@ function Thread({ c, p }: { c: CommentPlain; p: ThreadsProps }) {
           <CloseIcon />
         </button>
       </div>
-      <div className="seg" role="group" aria-label="Status">
-        {(["open", "working", "resolved"] as const).map((st) => (
-          <button key={st} type="button" className={c.status === st ? "on" : ""} aria-pressed={c.status === st} onClick={() => p.onStatus(c.id, st)}>
-            {STATUS_LABEL[st]}
-          </button>
-        ))}
-      </div>
+      {goneNote ? (
+        <p className="note-orphan" data-testid="gone-note">
+          {goneNote}
+        </p>
+      ) : (
+        <div className="seg" role="group" aria-label="Status">
+          {(["open", "working", "resolved"] as const).map((st) => (
+            <button key={st} type="button" className={c.status === st ? "on" : ""} aria-pressed={c.status === st} onClick={() => p.onStatus(c.id, st)}>
+              {STATUS_LABEL[st]}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="first">
         <strong>{c.body}</strong>
         <small className="muted">
@@ -205,19 +215,21 @@ function Thread({ c, p }: { c: CommentPlain; p: ThreadsProps }) {
       {linked.map((s) => (
         <SuggestionBody key={s.id} s={s} act={p.act} />
       ))}
-      <div className="reply-row">
-        <input
-          className="label-input"
-          value={reply}
-          placeholder="Reply..."
-          aria-label="Reply"
-          onChange={(e) => setReply(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && send()}
-        />
-        <button type="button" className="primary send" disabled={!reply.trim()} onClick={send}>
-          Send
-        </button>
-      </div>
+      {!goneNote && (
+        <div className="reply-row">
+          <input
+            className="label-input"
+            value={reply}
+            placeholder="Reply..."
+            aria-label="Reply"
+            onChange={(e) => setReply(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && send()}
+          />
+          <button type="button" className="primary send" disabled={!reply.trim()} onClick={send}>
+            Send
+          </button>
+        </div>
+      )}
       {!p.phone && others.length > 0 && (
         <>
           <h3>Also open</h3>

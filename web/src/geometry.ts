@@ -1,4 +1,4 @@
-import { getEntry, textBounds } from "../../src/catalog/catalog";
+import { PART_TYPE, getEntry, textBounds } from "../../src/catalog/catalog";
 import { comparePaint } from "../../src/model/doc";
 import type { Element } from "../../src/model/types";
 
@@ -96,6 +96,8 @@ export type Capabilities = { move: boolean; resize: boolean; endpoints: boolean 
 export function capabilities(type: string): Capabilities {
   const e = getEntry(type);
   if (!e || e.kind === "full") return { move: false, resize: false, endpoints: false };
+  // a part instance has the size of its part: it moves but never resizes
+  if (type === PART_TYPE) return { move: true, resize: false, endpoints: false };
   if (e.kind === "point") return { move: true, resize: false, endpoints: false };
   const line = type === "l" || type === "a";
   return { move: true, resize: !line, endpoints: line };

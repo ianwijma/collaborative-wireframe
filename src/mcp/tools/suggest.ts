@@ -2,6 +2,8 @@ import * as Y from "yjs";
 import { z } from "zod";
 import type { Diagnostic } from "../../iw/types.js";
 import { addSuggestion, readSuggestions, type SuggestionStatus } from "../../model/comments.js";
+import { PART_TYPE } from "../../catalog/catalog.js";
+import { canvasSize } from "../../catalog/docking.js";
 import { elementToPlain, getVariant, getVariantCanvas, getVariantElements, listElements } from "../../model/doc.js";
 import { applyOps, diffToOps, OpError, type EditOp } from "../../model/ops.js";
 import type { Element } from "../../model/types.js";
@@ -23,13 +25,14 @@ import { opSchema } from "./edit-elements.js";
 import { humanGuard } from "./write-wf.js";
 
 export const suggestDescription =
-  "Propose a change without making it: use it when the change would alter work a person did not ask you to touch. They see it on the canvas and Apply or Dismiss it; the canvas does not change until they apply. " +
+  "Propose a change without making it (to a screen/variant, or to a part with `part`): use it when the change would alter work a person did not ask you to touch. They see it on the canvas and Apply or Dismiss it; the canvas does not change until they apply. " +
   'Give exactly one of `ops` (same ops and "<screen>/<variant>/<id>" ids as edit_elements) or `text` (the full .wf of the screen/variant, like write_wf). Pass the `base` of your last read_canvas. ' +
   "`comment_id` links it to the comment it answers; without `screen` the comment's screen/variant is used. wait_for_comments tells you when it is applied, dismissed or stale. Returns {ok:true, suggestion_id, ops_count}, or {ok:false, diagnostics, formatted} when the .wf text has IW diagnostics.";
 
 export const suggestShape = {
   screen: z.string().optional().describe("Screen id or name; default: the comment's screen, else the first screen"),
   variant: z.string().optional().describe("Variant id or name; default: main (or the comment's)"),
+  part: z.string().optional().describe("Part id or name: suggest a change to a shared part instead of a screen"),
   base: z.number().int().describe("`base` of your last read_canvas"),
   summary: z.string().min(1).describe("One line the person reads on the Apply card"),
   comment_id: z.string().optional().describe("The comment this answers"),
@@ -48,14 +51,23 @@ function cloneDoc(doc: Y.Doc): Y.Doc {
   return copy;
 }
 
-/** The ops with bare element ids (the LLM sends `<screen>/<variant>/<id>`). */
+/** The ops with bare element ids (the LLM sends `<screen>/<variant>/<id>`). A part instance gets its part's size, so it applies the same later. */
 function bareOps(t: Target, ops: readonly EditOp[]): EditOp[] {
   return ops.map((op): EditOp => {
-    if (op.op === "add") return op.above_id === undefined ? op : { ...op, above_id: localId(t, op.above_id) };
+    if (op.op === "add") {
+      const size = op.type.toLowerCase() === PART_TYPE ? partSizeOf(t.doc.ydoc, String(op.props?.partId)) : undefined;
+      const sized = size ? { ...op, w: size.w, h: size.h } : op;
+      return sized.above_id === undefined ? sized : { ...sized, above_id: localId(t, sized.above_id) };
+    }
     if (op.op === "update") return { ...op, id: localId(t, op.id) };
     if (op.op === "delete") return { ...op, id: localId(t, op.id) };
     return { ...op, id: localId(t, op.id), ...(op.above_id !== undefined ? { above_id: localId(t, op.above_id) } : {}) };
   });
+}
+
+function partSizeOf(doc: Y.Doc, partId: string): { w: number; h: number } | undefined {
+  const part = doc.getMap<Y.Map<unknown>>("parts").get(partId);
+  return part ? canvasSize(getVariantCanvas(part)) : undefined;
 }
 
 export function suggest(
@@ -63,6 +75,7 @@ export function suggest(
   args: {
     screen?: string | undefined;
     variant?: string | undefined;
+    part?: string | undefined;
     base: number;
     summary: string;
     comment_id?: string | undefined;
@@ -75,9 +88,9 @@ export function suggest(
   checkBase(doc, args.base);
   const comment = args.comment_id === undefined ? undefined : threadById(doc, args.comment_id);
   const t =
-    args.screen === undefined && comment
+    args.screen === undefined && args.part === undefined && comment
       ? resolveTarget(doc, comment.screen, comment.variant)
-      : resolveTarget(doc, args.screen, args.variant);
+      : resolveTarget(doc, args.screen, args.variant, args.part);
   const realMap = getVariantElements(t.variant);
 
   let ops: EditOp[];
@@ -87,6 +100,7 @@ export function suggest(
       ops = bareOps(t, args.ops);
       // a dry run: every op must work, none is touched by a human after `base`
       const res = applyOps(scratch, t.screenId, t.variantId, ops, "suggest:dry-run", {
+        partSize: (partId) => partSizeOf(scratch, partId),
         guard: (id) => {
           const [edit] = humanEditsSince(t, [id], args.base);
           if (edit) {

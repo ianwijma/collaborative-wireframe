@@ -34,6 +34,39 @@ function anyDistance(a: Element, b: ParsedElement): number {
 }
 
 /**
+ * D50 stage 1 only: same type, same label, same position within `tolerance` (after moving `expected` by dx, dy).
+ * Used to find the lines of an inlined part (OQ-61). Returns [expected element, parsed element] pairs, each side once.
+ */
+export function matchStageOne(
+  expected: readonly Element[],
+  parsed: readonly ParsedElement[],
+  dx = 0,
+  dy = 0,
+  tolerance: number = DEFAULT_TOLERANCE,
+): Array<[Element, ParsedElement]> {
+  const cands: Array<{ ei: number; pi: number; d: number }> = [];
+  expected.forEach((e, ei) => {
+    const moved = { ...e, x: e.x + dx, y: e.y + dy };
+    parsed.forEach((p, pi) => {
+      if (e.type !== p.type || labelOf(e) !== labelOf(p)) return;
+      const d = distance(moved, p, tolerance);
+      if (Number.isFinite(d)) cands.push({ ei, pi, d });
+    });
+  });
+  cands.sort((a, b) => a.d - b.d || a.pi - b.pi || a.ei - b.ei);
+  const takenE = new Set<number>();
+  const takenP = new Set<number>();
+  const out: Array<[number, Element, ParsedElement]> = [];
+  for (const c of cands) {
+    if (takenE.has(c.ei) || takenP.has(c.pi)) continue;
+    takenE.add(c.ei);
+    takenP.add(c.pi);
+    out.push([c.ei, expected[c.ei]!, parsed[c.pi]!]);
+  }
+  return out.sort((a, b) => a[0] - b[0]).map(([, e, p]) => [e, p]);
+}
+
+/**
  * D43 / D50 / spec 3.1. Existing elements are matched to the parsed ones in three passes:
  *  1. same type + same label + same position (within tolerance),
  *  2. same type + same label (nearest),

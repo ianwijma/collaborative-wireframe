@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type * as Y from "yjs";
 import { addScreen, createDoc, getVariant, getVariantElements } from "../src/model/doc";
+import { createVariant, deleteScreen, deleteVariant } from "../src/model/structure";
 import {
   addElement,
   duplicate,
@@ -195,6 +196,19 @@ describe("web model", () => {
     const want = readView(doc, { screen: second.screenId, variant: second.variantId })!;
     expect(want).toMatchObject({ screenId: second.screenId, variantId: second.variantId, screenName: "Second" });
     expect(readView(doc, { screen: "nope", variant: "main" })!.screenId).toBe(first.screenId);
+  });
+
+  it("readView: the shown variant is deleted -> the main of the same screen, not the first screen", () => {
+    const { doc } = setup();
+    const first = readView(doc)!;
+    const second = addScreen(doc, { name: "Second" });
+    const b = createVariant(doc, second.screenId, second.variantId, {}, "human:u1");
+    expect(readView(doc, { screen: second.screenId, variant: b })!).toMatchObject({ screenId: second.screenId, variantId: b });
+    deleteVariant(doc, second.screenId, b, "human:u1");
+    expect(readView(doc, { screen: second.screenId, variant: b })!).toMatchObject({ screenId: second.screenId, variantId: second.variantId, screenName: "Second" });
+    // the screen is gone too: the first screen
+    deleteScreen(doc, second.screenId, "human:u1");
+    expect(readView(doc, { screen: second.screenId, variant: b })!.screenId).toBe(first.screenId);
   });
 
   it("llmNote shows the note only while Claude is working", () => {

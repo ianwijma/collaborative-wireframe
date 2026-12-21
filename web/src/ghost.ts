@@ -17,7 +17,7 @@ export function ghostView(doc: Y.Doc, live: View, s: SuggestionPlain): { view: V
   try {
     Y.applyUpdate(temp, Y.encodeStateAsUpdate(doc));
     const res = applyOps(temp, s.screen, s.variant, s.ops, "ghost");
-    const view = readView(temp);
+    const view = readView(temp, { screen: live.screenId, variant: live.variantId });
     if (!view || view.screenId !== live.screenId || view.variantId !== live.variantId) return undefined;
     const after = new Map(view.elements.map((e) => [e.id, e]));
     const before = new Map(live.elements.map((e) => [e.id, e]));

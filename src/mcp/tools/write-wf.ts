@@ -2,11 +2,15 @@ import { z } from "zod";
 import type { Diagnostic } from "../../iw/types.js";
 import { commentExists } from "../../model/comments.js";
 import { applyWf } from "../../wf/apply.js";
-import { matchElements } from "../../wf/match.js";
+import { matchElements, matchStageOne } from "../../wf/match.js";
+import { PART_TYPE } from "../../catalog/catalog.js";
+import { PART_VARIANT, getVariantElements, listElements, partContainerId } from "../../model/doc.js";
+import type * as Y from "yjs";
 import {
   HumanEditedError,
   checkBase,
   exposeId,
+  humanEditsIn,
   humanEditsSince,
   originOf,
   requireDoc,
@@ -18,11 +22,12 @@ import {
 } from "../context.js";
 
 export const writeWfDescription =
-  "Big changes: send the full .wf of one screen/variant. Element ids are kept by matching (same type + label + position), new elements get new ids, the rest is deleted. All or nothing: any IW diagnostic (syntax, overlap, outside, text-overflow, hidden) or unsupported statement (use, g, z) rejects the write; fix the text and send it again. Returns {ok:true, applied:{updated, added, deleted}, newIds, deleted, base, diagnostics:[]} or {ok:false, diagnostics, formatted}. Call set_status(true) when you start a task and set_status(false) when you are done.";
+  "Big changes: send the full .wf of one screen/variant (or of one part: pass `part` instead of `screen`). Element ids are kept by matching (same type + label + position), new elements get new ids, the rest is deleted. A screen that uses parts has their lines in its text: keep all lines of a part exactly as read_canvas shows them (the instance stays; move them all by the same offset to move it) or remove all of them (the instance is deleted); a part with only some of its lines is rejected. Change a part itself with `part`. All or nothing: any IW diagnostic (syntax, overlap, outside, text-overflow, hidden) or unsupported statement (use, g, z) rejects the write; fix the text and send it again. Returns {ok:true, applied:{updated, added, deleted}, newIds, deleted, base, diagnostics:[]} or {ok:false, diagnostics, formatted}. Call set_status(true) when you start a task and set_status(false) when you are done.";
 
 export const writeWfShape = {
-  screen: z.string().describe("Screen id or name"),
+  screen: z.string().optional().describe("Screen id or name (required unless `part` is given)"),
   variant: z.string().optional().describe("Variant id or name; default: main"),
+  part: z.string().optional().describe("Part id or name: write a shared part instead of a screen"),
   base: z.number().int().describe("`base` of your last read_canvas"),
   summary: z.string().describe("One line: what this change does"),
   text: z.string().describe("The complete .wf text"),
@@ -55,18 +60,47 @@ type WfGuard = NonNullable<Parameters<typeof applyWf>[5]>;
 
 /** D11: the `applyWf` guard that throws a HumanEditedError for an element a human changed or deleted after `base`. */
 export function humanGuard(t: Target, base: number): WfGuard {
-  return (touched, added) => {
+  return (touched, added, touchedParts = []) => {
     const edited = humanEditsSince(t, touched, base);
+    // deleting or moving a part instance (or losing lines of it) from a text older than a human edit inside the part
+    for (const e of humanEditsIn(t.doc, base, { prefixes: touchedParts.map((p) => `@part:${p}/@part/`) })) {
+      if (!edited.some((x) => x.id === e.id)) edited.push(e);
+    }
     // a stale line the human deleted after `base` would come back as an add: reject it too
     const gone = t.doc.humanDeletedSince(t.screenId, t.variantId, base);
-    if (gone.length > 0 && added.length > 0) {
+    const goneParts = gone.filter((g) => g.element.type === PART_TYPE);
+    const goneOthers = gone.filter((g) => g.element.type !== PART_TYPE);
+    if (goneOthers.length > 0 && added.length > 0) {
       const hits = matchElements(
-        gone.map((g) => g.element),
+        goneOthers.map((g) => g.element),
         added,
       );
       for (const [id] of hits.matched) {
-        const g = gone.find((x) => x.element.id === id)!;
+        const g = goneOthers.find((x) => x.element.id === id)!;
         edited.push({ id: exposeId(t, id), current: null, editedBy: g.edit.author, seq: g.edit.seq, kind: "delete" });
+      }
+    }
+    // an instance a human deleted: its inlined lines in the stale text would come back as plain elements
+    for (const g of goneParts) {
+      const part = t.doc.ydoc.getMap<Y.Map<unknown>>("parts").get(String(g.element.props.partId));
+      if (!part || added.length === 0) continue;
+      const lines = listElements(getVariantElements(part)).filter((e) => e.type !== PART_TYPE);
+      if (lines.length > 0 && matchStageOne(lines, added, g.element.x, g.element.y).length === lines.length) {
+        edited.push({ id: exposeId(t, g.element.id), current: null, editedBy: g.edit.author, seq: g.edit.seq, kind: "delete" });
+      }
+    }
+    // an element a human deleted inside a part: the stale text still has its line, and next to the (shorter) instance
+    // it would come back as a plain screen element (D11)
+    if (added.length > 0) {
+      for (const inst of listElements(getVariantElements(t.variant)).filter((e) => e.type === PART_TYPE)) {
+        const partId = String(inst.props.partId);
+        const deleted = t.doc.humanDeletedSince(partContainerId(partId), PART_VARIANT, base);
+        for (const [el] of matchStageOne(deleted.map((g) => g.element), added, inst.x, inst.y)) {
+          const id = `${partContainerId(partId)}/${PART_VARIANT}/${el.id}`;
+          if (edited.some((x) => x.id === id)) continue;
+          const g = deleted.find((x) => x.element.id === el.id)!;
+          edited.push({ id, current: null, editedBy: g.edit.author, seq: g.edit.seq, kind: "delete" });
+        }
       }
     }
     if (edited.length > 0) throw new HumanEditedError(edited);
@@ -76,11 +110,20 @@ export function humanGuard(t: Target, base: number): WfGuard {
 /** D11: rejects the whole write when an element it would update or delete was changed by a human after `base`. */
 export function writeWf(
   ctx: ToolContext,
-  args: { screen: string; variant?: string | undefined; base: number; summary: string; text: string; comment_id?: string | undefined },
+  args: {
+    screen?: string | undefined;
+    variant?: string | undefined;
+    part?: string | undefined;
+    base: number;
+    summary: string;
+    text: string;
+    comment_id?: string | undefined;
+  },
 ): WriteWfResult {
   const doc = requireDoc(ctx);
   checkBase(doc, args.base);
-  const t = resolveTarget(doc, args.screen, args.variant);
+  if (args.screen === undefined && args.part === undefined) throw new Error("pass `screen` (or `part`)");
+  const t = resolveTarget(doc, args.screen, args.variant, args.part);
   let r: ReturnType<typeof applyWf>;
   try {
     r = applyWf(doc.ydoc, t.screenId, t.variantId, args.text, originOf(ctx), humanGuard(t, args.base));

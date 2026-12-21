@@ -56,14 +56,29 @@ export function PropertyBar({
         transform: pos.above ? "translateY(-100%)" : undefined,
       }}
     >
-      {usesLabel(el) && <LabelField key={el.id} el={el} onCommit={actions.setLabel} />}
-      <FlagToggles el={el} onFlags={actions.setFlags} />
-      <NumberSteppers el={el} onFlags={actions.setFlags} onSize={actions.setSize} />
-      <ColorRow el={el} onFlags={actions.setFlags} />
+      {actions.part ? (
+        <>
+          <span className="part-name" data-testid="part-bar-name">
+            Part: {actions.part.name}
+          </span>
+          <button type="button" className="btn small" onClick={actions.part.open}>
+            Edit part
+          </button>
+        </>
+      ) : (
+        <>
+          {usesLabel(el) && <LabelField key={el.id} el={el} onCommit={actions.setLabel} />}
+          <FlagToggles el={el} onFlags={actions.setFlags} />
+          <NumberSteppers el={el} onFlags={actions.setFlags} onSize={actions.setSize} />
+          <ColorRow el={el} onFlags={actions.setFlags} />
+        </>
+      )}
       <span className="sep" />
-      <button type="button" className="icon" aria-label="Duplicate" title="Duplicate (Ctrl+D)" onClick={actions.duplicate}>
-        {ICONS.duplicate}
-      </button>
+      {!actions.part && (
+        <button type="button" className="icon" aria-label="Duplicate" title="Duplicate (Ctrl+D)" onClick={actions.duplicate}>
+          {ICONS.duplicate}
+        </button>
+      )}
       <button type="button" className="icon" aria-label="Layer up" title="Layer up" onClick={() => actions.layer("up")}>
         {ICONS.up}
       </button>
