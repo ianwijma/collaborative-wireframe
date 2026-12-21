@@ -4,6 +4,7 @@ import { applyWf } from "../../wf/apply.js";
 import { matchElements } from "../../wf/match.js";
 import {
   HumanEditedError,
+  checkBase,
   exposeId,
   humanEditsSince,
   originOf,
@@ -15,7 +16,7 @@ import {
 } from "../context.js";
 
 export const writeWfDescription =
-  "Big changes: send the full .wf of one screen/variant. Element ids are kept by matching (same type + label + position), new elements get new ids, the rest is deleted. All or nothing: any IW diagnostic (syntax, overlap, outside, text-overflow, hidden) or unsupported statement (use, g, z) rejects the write; fix the text and send it again. Returns {ok:true, applied:{updated, added, deleted}, newIds, deleted, base, diagnostics:[]} or {ok:false, diagnostics, formatted}.";
+  "Big changes: send the full .wf of one screen/variant. Element ids are kept by matching (same type + label + position), new elements get new ids, the rest is deleted. All or nothing: any IW diagnostic (syntax, overlap, outside, text-overflow, hidden) or unsupported statement (use, g, z) rejects the write; fix the text and send it again. Returns {ok:true, applied:{updated, added, deleted}, newIds, deleted, base, diagnostics:[]} or {ok:false, diagnostics, formatted}. Call set_status(true) when you start a task and set_status(false) when you are done.";
 
 export const writeWfShape = {
   screen: z.string().describe("Screen id or name"),
@@ -51,6 +52,7 @@ export function writeWf(
   args: { screen: string; variant?: string | undefined; base: number; summary: string; text: string },
 ): WriteWfResult {
   const doc = requireDoc(ctx);
+  checkBase(doc, args.base);
   const t = resolveTarget(doc, args.screen, args.variant);
   let r: ReturnType<typeof applyWf>;
   try {

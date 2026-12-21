@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { pickerName, pickerTypes } from "./picker";
+import { pickerGroups, pickerName } from "./picker";
 
 const SearchIcon = () => (
   <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
@@ -8,7 +8,7 @@ const SearchIcon = () => (
   </svg>
 );
 
-/** Search field + type list (desktop panel) or 3-column grid (phone sheet). Click/tap adds. */
+/** Search field + grouped type list (desktop panel) or grouped 3-column grid (phone sheet). Click/tap adds. */
 export function ElementPicker({
   layout,
   hint,
@@ -19,7 +19,7 @@ export function ElementPicker({
   onAdd: (type: string) => void;
 }) {
   const [query, setQuery] = useState("");
-  const types = pickerTypes(query);
+  const groups = pickerGroups(query);
   return (
     <div className={`picker ${layout}`}>
       <label className="search">
@@ -32,16 +32,23 @@ export function ElementPicker({
           aria-label="Search elements"
         />
       </label>
-      <ul className="types">
-        {types.map((t) => (
-          <li key={t}>
-            <button type="button" className="type" onClick={() => onAdd(t)}>
-              {pickerName(t)}
-            </button>
-          </li>
+      <div className="groups">
+        {groups.map((g) => (
+          <section key={g.title} className="group" aria-label={g.title}>
+            <h3>{g.title}</h3>
+            <ul className="types">
+              {g.types.map((t) => (
+                <li key={t}>
+                  <button type="button" className="type" onClick={() => onAdd(t)}>
+                    {pickerName(t)}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
         ))}
-        {types.length === 0 && <li className="nomatch">No match</li>}
-      </ul>
+        {groups.length === 0 && <p className="nomatch">No match</p>}
+      </div>
       <p className="hint">{hint}</p>
     </div>
   );

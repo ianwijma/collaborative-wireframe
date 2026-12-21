@@ -13,6 +13,8 @@ export interface Peer {
   dragging: string | null;
   /** LLM only: ms epoch of its last tool call */
   activeAt: number | undefined;
+  /** LLM only: set by its `set_status` tool (D72) */
+  working?: boolean | undefined;
   /** when `cursor` last changed (ms), for the 10 s hide rule */
   cursorAt: number;
   /** LOCAL time (ms) at which the current `activeAt` value arrived (server and local clocks may differ) */
@@ -61,6 +63,7 @@ export function usePeers(awareness: Awareness | undefined): Peer[] {
           cursor,
           dragging: s.dragging ?? null,
           activeAt,
+          working: "working" in s ? (s as { working?: boolean }).working === true : undefined,
           cursorAt: cursorAt.current.get(clientId) ?? 0,
           activeSeenAt,
         });
@@ -141,9 +144,10 @@ export function useNow(ms = 1000): number {
   return now;
 }
 
-/** "Claude working" when the LLM's last tool call is under 10 s old; undefined when no LLM state. */
+/** "working" when the LLM state has `working: true` and its `activeAt` changed under 10 s ago (D72); undefined when no LLM state. */
 export function llmStatus(peers: readonly Peer[], now: number): "working" | "idle" | undefined {
   const llm = peers.find((p) => p.user.kind === "llm");
   if (!llm) return undefined;
-  return llm.activeSeenAt !== undefined && now - llm.activeSeenAt < LLM_ACTIVE_MS ? "working" : "idle";
+  const fresh = llm.activeSeenAt !== undefined && now - llm.activeSeenAt < LLM_ACTIVE_MS;
+  return llm.working === true && fresh ? "working" : "idle";
 }

@@ -1,4 +1,6 @@
-import { ALIASES, CATALOG, getEntry } from "../../src/catalog/catalog";
+import { ALIASES, CATALOG, getEntry, type CatalogEntry } from "../../src/catalog/catalog";
+import { comparePaint } from "../../src/model/doc";
+import type { Element } from "../../src/model/types";
 
 /** Short human names for the element picker, one per catalog type. */
 export const PICKER_NAMES: Readonly<Record<string, string>> = {
@@ -42,32 +44,55 @@ export const PICKER_NAMES: Readonly<Record<string, string>> = {
   blur: "Blur",
 };
 
-/** Types shown before anything is typed. */
-export const DEFAULT_PICKER: readonly string[] = [
-  "btn",
-  "in",
-  "t",
-  "h",
-  "i",
-  "chk",
-  "tog",
-  "list",
-  "card",
-  "table",
-  "nav",
-  "tabs",
+/** Form types: the catalog `box` group is split in Basic and Form (the catalog has no such split). */
+const FORM_TYPES: readonly string[] = ["btn", "in", "search", "chk", "radio", "tog", "slider", "seg", "sel"];
+
+const GROUP_TITLES: ReadonlyArray<{ title: string; match: (e: CatalogEntry) => boolean }> = [
+  { title: "Basic", match: (e) => e.group === "box" && !FORM_TYPES.includes(e.type) },
+  { title: "Form", match: (e) => e.group === "box" && FORM_TYPES.includes(e.type) },
+  { title: "Bars", match: (e) => e.group === "bar" },
+  { title: "Overlays", match: (e) => e.group === "overlay" },
+  { title: "Text", match: (e) => e.group === "point" },
+  { title: "Full-screen", match: (e) => e.kind === "full" },
 ];
 
 export function pickerName(type: string): string {
   return PICKER_NAMES[type] ?? getEntry(type)?.type ?? type;
 }
 
-/** Types to list: the default set for an empty query, else every catalog type matching name, type or alias. */
-export function pickerTypes(query: string): string[] {
+export interface PickerGroup {
+  title: string;
+  types: string[];
+}
+
+/** All catalog types in groups (D77); a query keeps the types matching name, type or alias, and drops empty groups. */
+export function pickerGroups(query: string): PickerGroup[] {
   const q = query.trim().toLowerCase();
-  if (!q) return [...DEFAULT_PICKER];
-  return CATALOG.filter((e) => {
-    const names = [pickerName(e.type), e.type, ...e.aliases, ...Object.keys(ALIASES).filter((a) => ALIASES[a] === e.type)];
-    return names.some((n) => n.toLowerCase().includes(q));
-  }).map((e) => e.type);
+  const hit = (e: CatalogEntry) =>
+    !q ||
+    [pickerName(e.type), e.type, ...e.aliases, ...Object.keys(ALIASES).filter((a) => ALIASES[a] === e.type)].some((n) =>
+      n.toLowerCase().includes(q),
+    );
+  return GROUP_TITLES.map((g) => ({ title: g.title, types: CATALOG.filter((e) => g.match(e) && hit(e)).map((e) => e.type) })).filter(
+    (g) => g.types.length > 0,
+  );
+}
+
+/** Flat list of the matching types. */
+export function pickerTypes(query: string): string[] {
+  return pickerGroups(query).flatMap((g) => g.types);
+}
+
+export interface LayerRow {
+  id: string;
+  name: string;
+  label: string;
+}
+
+/** D73: every element in paint order, top first. */
+export function layerRows(elements: readonly Element[]): LayerRow[] {
+  return [...elements]
+    .sort(comparePaint)
+    .reverse()
+    .map((e) => ({ id: e.id, name: pickerName(e.type), label: e.props.label ?? "" }));
 }

@@ -42,6 +42,8 @@ export interface LlmAwareness {
   dragging: null;
   /** ms epoch of its last tool call */
   activeAt: number;
+  /** set by the `set_status` tool (D72): true while the LLM works on a task */
+  working: boolean;
 }
 
 export type AwarenessState = HumanAwareness | LlmAwareness;

@@ -14,6 +14,9 @@ Choices not yet covered by `docs/decisions.md`. Answered items move to the decis
 | OQ-36 | Content of a new doc. | One screen `Screen 1`, variant `main`, canvas `phone`, style `sketch`, no elements | `desktop` canvas; style `clean` |
 | OQ-37 | M1 chrome before the M2 panels exist. | Top bar: inert menu icon, screen name, sync status chip; canvas fills the rest; no rail/tabs/drawer | Show the rail/tabs disabled |
 | OQ-38 | Human identity in M1 (D22 asks name + colour once). | M1 creates a random stable user id in browser storage, no prompt; the prompt comes with presence in M2 | Prompt in M1 |
+| OQ-50 | `set_status({working, note?})`: show the `note`? | Accepted but not shown or stored | Show it in the Claude chip tooltip |
+| OQ-51 | How long human-delete records are kept for `base` checks. | The last 1000 per doc | Until every connected LLM's base is past it |
+| OQ-52 | Elements panel groups (catalog has no Basic/Form split). | Basic, Form (btn in search chk radio tog slider seg sel), Bars, Overlays, Text, Full-screen | Catalog `group` as is (box, bar, overlay, point, full) |
 
 ## To be confirmed
 

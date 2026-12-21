@@ -89,15 +89,26 @@ export function humanEditsSince(t: Target, ids: Iterable<string>, base: number):
   return out;
 }
 
+/** R1: a `base` above the doc's seq comes from another doc or the future; the edit is refused. */
+export function checkBase(doc: HostedDoc, base: number): void {
+  if (base > doc.seq) {
+    throw new Error(
+      `base ${base} is from another doc or the future (this doc is at ${doc.seq}); call read_canvas again and use its base`,
+    );
+  }
+}
+
 /** Marks the LLM as active on the doc (awareness `activeAt`), and optionally where it looked or worked. */
 export function touchLlm(
   t: Pick<Target, "doc"> & Partial<Pick<Target, "screenId" | "variantId">>,
   selection?: string[],
+  working?: boolean,
 ): void {
   t.doc.touchLlm({
     ...(t.screenId !== undefined ? { screen: t.screenId } : {}),
     ...(t.variantId !== undefined ? { variant: t.variantId } : {}),
     ...(selection !== undefined ? { selection } : {}),
+    ...(working !== undefined ? { working } : {}),
   });
 }
 

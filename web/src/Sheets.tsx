@@ -1,5 +1,5 @@
 import type { Element } from "../../src/model/types";
-import { ColorRow, FlagToggles, ICONS, LabelField, usesLabel, type EditActions } from "./EditControls";
+import { ColorRow, FlagToggles, ICONS, LabelField, NumberSteppers, usesLabel, type EditActions } from "./EditControls";
 import { ElementPicker } from "./ElementPicker";
 import { pickerName } from "./picker";
 
@@ -25,6 +25,7 @@ export function EditSheet({ el, actions }: { el: Element; actions: EditActions }
       <h2>{pickerName(el.type)}</h2>
       {usesLabel(el) && <LabelField key={el.id} el={el} onCommit={actions.setLabel} className="label-input wide" />}
       <FlagToggles el={el} onFlags={actions.setFlags} />
+      <NumberSteppers el={el} onFlags={actions.setFlags} onSize={actions.setSize} />
       <ColorRow el={el} onFlags={actions.setFlags} />
       <div className="row3">
         <button type="button" className="btn" onClick={actions.duplicate}>

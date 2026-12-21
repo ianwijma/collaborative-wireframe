@@ -9,9 +9,11 @@ import { getContext } from "../src/mcp/tools/get-context.js";
 import { listTypes } from "../src/mcp/tools/list-types.js";
 import { openCanvas } from "../src/mcp/tools/open-canvas.js";
 import { readCanvas } from "../src/mcp/tools/read-canvas.js";
+import { setStatus } from "../src/mcp/tools/set-status.js";
 import { writeWf } from "../src/mcp/tools/write-wf.js";
+import { MAX_HUMAN_DELETES } from "../src/server/host.js";
 import type { ToolContext } from "../src/mcp/context.js";
-import { getVariant, getVariantElements, listElements, type YElement } from "../src/model/doc.js";
+import { getVariant, getVariantElements, listElements, plainToElement, type YElement } from "../src/model/doc.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 
@@ -576,6 +578,56 @@ describe("element edits (spec 6a rule 2)", () => {
     expect(res.applied).toHaveLength(1);
   });
 
+  it("R1: a base from another doc or the future is refused; the target doc's own index still catches human edits", async () => {
+    const { ctx, screen } = await open();
+    const a = editElements(ctx, { screen, base: 0, summary: "many", ops: [add("btn", 20, 20, 100, 40, "A"), add("btn", 20, 80, 100, 40, "B")] });
+    for (let i = 0; i < 5; i++) editElements(ctx, { screen, base: a.base + i, summary: "more", ops: [add("t", 150, 20 + i * 30, undefined, undefined, `T${i}`)] });
+    const highBase = readCanvas(ctx, {}).base;
+    expect(highBase).toBeGreaterThanOrEqual(6);
+
+    await openCanvas(ctx, { doc: "other" });
+    const doc = ctx.host.get("other")!;
+    const screenB = readCanvas(ctx, {}).screen;
+    expect(() => editElements(ctx, { screen: screenB, base: highBase, summary: "x", ops: [add("btn", 20, 20, 100, 40, "X")] })).toThrow(/another doc or the future/);
+    expect(() => writeWf(ctx, { screen: screenB, base: highBase, summary: "x", text: "phone\nstyle clean\n" })).toThrow(/another doc or the future/);
+    expect(doc.seq).toBe(0);
+
+    const first = editElements(ctx, { screen: screenB, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "X")] });
+    const x = first.newIds[0]!;
+    const realBase = readCanvas(ctx, {}).base;
+    doc.ydoc.transact(() => getVariantElements(getVariant(doc.ydoc, screenB)!).get(x.split("/")[2]!)!.set("x", 77), "human:ana");
+    const res = editElements(ctx, { screen: screenB, base: realBase, summary: "stale", ops: [{ op: "update", id: x, set: { x: 5 } }] });
+    expect(res.rejected[0]).toMatchObject({ id: x, editedBy: "ana" });
+  });
+
+  it("R5: LLM deletes drop their edit records; human deletes are kept but capped", async () => {
+    const { ctx, screen } = await open();
+    const doc = ctx.host.get("default")!;
+    const first = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
+    const a = first.newIds[0]!;
+    expect(doc.elementEdits.size).toBe(1);
+    editElements(ctx, { screen, base: first.base, summary: "gone", ops: [{ op: "delete", id: a }] });
+    expect(doc.elementEdits.size).toBe(0);
+
+    const map = getVariantElements(getVariant(doc.ydoc, screen)!);
+    const total = MAX_HUMAN_DELETES + 5;
+    const ids: string[] = [];
+    doc.ydoc.transact(() => {
+      for (let i = 0; i < total; i++) {
+        const id = `e${String(i).padStart(4, "0")}`;
+        ids.push(id);
+        map.set(id, plainToElement({ id, type: "btn", x: 0, y: 0, w: 10, h: 10, layer: 0, order: `a${String(i).padStart(4, "0")}`, props: { flags: [] }, createdBy: "human:ana", createdAt: 0 }));
+      }
+    }, "human:ana");
+    for (const id of ids) doc.ydoc.transact(() => map.delete(id), "human:ana");
+    expect(doc.elementEdits.size).toBe(MAX_HUMAN_DELETES);
+    // the newest delete is still tracked and rejects a stale op, the oldest was pruned
+    const newest = ids[ids.length - 1]!;
+    expect(doc.elementEdit(screen, "main", newest)).toMatchObject({ kind: "delete", author: "ana" });
+    expect(doc.elementEdit(screen, "main", ids[0]!)).toBeUndefined();
+    expect(doc.humanDeletedSince(screen, "main", 0)).toHaveLength(MAX_HUMAN_DELETES);
+  });
+
   it("write_wf lists every human-edited element in its rejection", async () => {
     const { ctx, screen } = await open();
     writeWf(ctx, { screen, base: 0, summary: "draw", text: "phone\nstyle clean\nbtn 20 20 140 64 Go\nt 20 100 Hello\n" });
@@ -612,10 +664,31 @@ describe("LLM presence, get_context, read_canvas scope selection", () => {
     readCanvas(ctx, {});
     expect(state().selection).toEqual([ids[1]]);
 
-    const w = writeWf(ctx, { screen, base: 3, summary: "draw", text: "phone\nstyle clean\nbtn 20 20 140 64 Go\n" });
+    const w = writeWf(ctx, { screen, base: doc.seq, summary: "draw", text: "phone\nstyle clean\nbtn 20 20 140 64 Go\n" });
     expect(w.ok).toBe(true);
     if (!w.ok) return;
     expect(state().selection).toEqual(expect.arrayContaining(w.newIds.map((x) => x.split("/")[2]!)));
+  });
+
+  it("set_status sets working (D72); other tool calls only bump activeAt", async () => {
+    const { ctx, screen } = await open();
+    const doc = ctx.host.get("default")!;
+    const state = () => doc.sync.awareness.getLocalState() as Record<string, unknown>;
+    expect(state().working).toBe(false);
+    await new Promise((r) => setTimeout(r, 5));
+    const t0 = state().activeAt as number;
+    expect(setStatus(ctx, { working: true, note: "drawing" })).toEqual({ working: true });
+    expect(state().working).toBe(true);
+    expect(state().activeAt as number).toBeGreaterThan(t0);
+    const res = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
+    readCanvas(ctx, {});
+    getContext(ctx);
+    expect(state().working).toBe(true);
+    expect(state().selection).toHaveLength(1);
+    expect(res.rejected).toEqual([]);
+    setStatus(ctx, { working: false });
+    expect(state().working).toBe(false);
+    expect(state()).toMatchObject({ user: { id: "llm" }, screen, variant: "main" });
   });
 
   it("get_context lists humans and the LLM with exposed selections; lastHuman is the one who changed last", async () => {
@@ -684,7 +757,7 @@ describe("LLM presence, get_context, read_canvas scope selection", () => {
 });
 
 describe("over MCP (in-memory transport)", () => {
-  it("lists the six tools and returns small JSON text", async () => {
+  it("lists the seven tools and returns small JSON text", async () => {
     const ctx = createContext({ port: 0 });
     cleanup.push(() => ctx.host.close());
     const server = createMcpServer(ctx);
@@ -696,7 +769,7 @@ describe("over MCP (in-memory transport)", () => {
     });
 
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(tools).toEqual(["edit_elements", "get_context", "list_element_types", "open_canvas", "read_canvas", "write_wf"]);
+    expect(tools).toEqual(["edit_elements", "get_context", "list_element_types", "open_canvas", "read_canvas", "set_status", "write_wf"]);
 
     const call = async (name: string, args: Record<string, unknown>) => {
       const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ type: string; text: string }>; isError?: boolean };

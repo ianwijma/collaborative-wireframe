@@ -1,5 +1,21 @@
-import { useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
-import { capabilities, elementRect, hitTest, movedPosition, resizedSize, sameRect, toCanvas, type Point, type Rect } from "./geometry";
+import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
+import type { Element } from "../../src/model/types";
+import {
+  capabilities,
+  changedFields,
+  elementRect,
+  endpoints,
+  gridFor,
+  hitTest,
+  movedEndpoint,
+  movedPosition,
+  resizedSize,
+  toCanvas,
+  type Point,
+  type Rect,
+  type RectWrite,
+} from "./geometry";
+import { beginGesture, endGesture, ownsPointer, pastThreshold, type Gesture, type GestureMode } from "./gesture";
 import { usesLabel } from "./EditControls";
 import type { View } from "./model";
 import { CURSOR_HIDE_MS, useNow, type Peer, type Presence } from "./presence";
@@ -9,26 +25,15 @@ export function artMargin(art: { width: number; height: number }, size: { w: num
   return { x: Math.max(0, (art.width - size.w) / 2), y: Math.max(0, (art.height - size.h) / 2) };
 }
 
-const MOVE_THRESHOLD = 4;
 const HIT_TOLERANCE_PX = 6;
-
-interface Drag {
-  mode: "move" | "resize";
-  pointerId: number;
-  touch: boolean;
-  start: Point;
-  /** element hit at pointer-down (move) or the selection (resize) */
-  hitId: string | null;
-  wasSelected: boolean;
-  moved: boolean;
-  active: boolean;
-}
 
 interface Preview {
   id: string;
   rect: Rect;
-  /** new x,y(,w,h) to write on release */
-  write: { x: number; y: number; w?: number; h?: number };
+  /** the element as it will be after release (for handle positions) */
+  el: Element;
+  /** fields to write on release (only these are compared and written) */
+  write: RectWrite;
 }
 
 export interface CanvasProps {
@@ -37,7 +42,7 @@ export interface CanvasProps {
   zoom: number;
   selectedId: string | null;
   onSelect: (id: string | null) => void;
-  onCommit: (id: string, rect: { x: number; y: number; w?: number; h?: number }) => void;
+  onCommit: (id: string, rect: RectWrite) => void;
   onLabel: (id: string, label: string) => void;
   peers: Peer[];
   presence: Presence;
@@ -45,10 +50,10 @@ export interface CanvasProps {
   children?: ReactNode;
 }
 
-/** IW svg as the base layer, plus an overlay (canvas px x zoom) for selection, drag preview, handle and other people. */
+/** IW svg as the base layer, plus an overlay (canvas px x zoom) for selection, drag preview, handles and other people. */
 export function Canvas(p: CanvasProps) {
   const { view, zoom, selectedId } = p;
-  const drag = useRef<Drag | null>(null);
+  const drag = useRef<Gesture | null>(null);
   const [preview, setPreviewState] = useState<Preview | null>(null);
   const previewRef = useRef<Preview | null>(null);
   const setPreview = (v: Preview | null) => {
@@ -56,6 +61,17 @@ export function Canvas(p: CanvasProps) {
     setPreviewState(v);
   };
   const [editing, setEditing] = useState<string | null>(null);
+
+  // R4: never leave `dragging` or the cursor behind when the canvas goes away
+  const presenceRef = useRef(p.presence);
+  presenceRef.current = p.presence;
+  useEffect(
+    () => () => {
+      presenceRef.current.setDragging(null);
+      presenceRef.current.setCursor(null);
+    },
+    [],
+  );
 
   const byId = new Map(view.elements.map((e) => [e.id, e]));
   const selected = selectedId ? byId.get(selectedId) : undefined;
@@ -66,54 +82,52 @@ export function Canvas(p: CanvasProps) {
   };
   const clientPt = (e: PointerEvent): Point => ({ x: e.clientX, y: e.clientY });
 
+  const start = (e: PointerEvent<HTMLDivElement>, mode: GestureMode, hitId: string | null, wasSelected: boolean): boolean => {
+    const next: Gesture = {
+      mode,
+      pointerId: e.pointerId,
+      touch: e.pointerType !== "mouse",
+      start: clientPt(e),
+      hitId,
+      wasSelected,
+      moved: false,
+      active: false,
+    };
+    // R2: one pointer owns the gesture; any other pointer is ignored until it ends
+    const r = beginGesture(drag.current, next);
+    if (!r.accepted) return false;
+    drag.current = r.gesture;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    return true;
+  };
+
   const down = (e: PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (editing) return;
     const hit = hitTest(view.elements, point(e), view.size, HIT_TOLERANCE_PX / zoom);
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const touch = e.pointerType !== "mouse";
-    drag.current = {
-      mode: "move",
-      pointerId: e.pointerId,
-      touch,
-      start: clientPt(e),
-      hitId: hit,
-      wasSelected: hit !== null && hit === selectedId,
-      moved: false,
-      active: false,
-    };
-    if (!touch && hit && hit !== selectedId) p.onSelect(hit);
+    if (!start(e, "move", hit, hit !== null && hit === selectedId)) return;
+    if (e.pointerType === "mouse" && hit && hit !== selectedId) p.onSelect(hit);
   };
 
-  const downHandle = (e: PointerEvent<HTMLDivElement>) => {
-    if (!selected) return;
+  const downHandle = (mode: GestureMode) => (e: PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    drag.current = {
-      mode: "resize",
-      pointerId: e.pointerId,
-      touch: e.pointerType !== "mouse",
-      start: clientPt(e),
-      hitId: selected.id,
-      wasSelected: true,
-      moved: false,
-      active: false,
-    };
+    if (!selected) return;
+    start(e, mode, selected.id, true);
   };
 
   const move = (e: PointerEvent<HTMLDivElement>) => {
     p.presence.setCursor(point(e));
     const d = drag.current;
-    if (!d || d.pointerId !== e.pointerId) return;
+    if (!ownsPointer(d, e.pointerId)) return;
     const sx = e.clientX - d.start.x;
     const sy = e.clientY - d.start.y;
-    if (!d.moved && Math.hypot(sx, sy) < MOVE_THRESHOLD) return;
+    if (!d.moved && !pastThreshold(sx, sy)) return;
     d.moved = true;
-    const id = d.hitId;
-    const el = id ? byId.get(id) : undefined;
+    const el = d.hitId ? byId.get(d.hitId) : undefined;
     if (!el) return;
     const caps = capabilities(el.type);
-    const allowed = d.mode === "resize" ? caps.resize : caps.move && (!d.touch || d.wasSelected);
+    const allowed =
+      d.mode === "resize" ? caps.resize : d.mode === "move" ? caps.move && (!d.touch || d.wasSelected) : caps.endpoints;
     if (!allowed) return;
     if (!d.active) {
       d.active = true;
@@ -121,24 +135,26 @@ export function Canvas(p: CanvasProps) {
     }
     const dx = sx / zoom;
     const dy = sy / zoom;
-    const base = elementRect(el, view.size);
-    if (d.mode === "move") {
-      const pos = movedPosition(el, dx, dy);
-      const rect = { ...base, x: base.x + (pos.x - el.x), y: base.y + (pos.y - el.y) };
-      setPreview({ id: el.id, rect, write: { x: pos.x, y: pos.y } });
-    } else {
-      const size = resizedSize(el, dx, dy);
-      setPreview({ id: el.id, rect: { ...base, ...size }, write: { x: el.x, y: el.y, ...size } });
-    }
+    const grid = gridFor(e);
+    let write: RectWrite;
+    if (d.mode === "move") write = movedPosition(el, dx, dy, grid);
+    else if (d.mode === "resize") write = resizedSize(el, dx, dy, grid);
+    else write = movedEndpoint(el, d.mode, dx, dy, grid);
+    const merged: Element = { ...el, ...write };
+    setPreview({ id: el.id, rect: elementRect(merged, view.size), el: merged, write });
   };
 
   const end = (e: PointerEvent<HTMLDivElement>, cancelled: boolean) => {
-    const d = drag.current;
-    if (!d || d.pointerId !== e.pointerId) return;
-    drag.current = null;
+    const r = endGesture(drag.current, e.pointerId);
+    drag.current = r.gesture;
+    const d = r.ended;
+    if (!d) return;
     if (d.active) p.presence.setDragging(null);
     const pv = previewRef.current;
-    if (pv && !cancelled && !sameRect(byId.get(pv.id), pv.write)) p.onCommit(pv.id, pv.write);
+    if (pv && !cancelled) {
+      const changed = changedFields(byId.get(pv.id), pv.write);
+      if (Object.keys(changed).length > 0) p.onCommit(pv.id, changed);
+    }
     setPreview(null);
     if (!d.moved && !cancelled && d.mode === "move") p.onSelect(d.hitId);
   };
@@ -156,7 +172,10 @@ export function Canvas(p: CanvasProps) {
   };
 
   const editEl = editing ? byId.get(editing) : undefined;
-  const selRect = selected ? (preview?.id === selected.id ? preview.rect : elementRect(selected, view.size)) : undefined;
+  const selEl = selected ? (preview?.id === selected.id ? preview.el : selected) : undefined;
+  const selRect = selEl ? (preview?.id === selEl.id ? preview.rect : elementRect(selEl, view.size)) : undefined;
+  const caps = selected ? capabilities(selected.type) : undefined;
+  const ends = selEl && caps?.endpoints ? endpoints(selEl) : undefined;
 
   return (
     <div className="board" ref={p.boardRef} style={{ width: view.size.w * zoom, height: view.size.h * zoom }}>
@@ -177,6 +196,7 @@ export function Canvas(p: CanvasProps) {
         onPointerMove={move}
         onPointerUp={(e) => end(e, false)}
         onPointerCancel={(e) => end(e, true)}
+        onLostPointerCapture={(e) => end(e, true)}
         onPointerLeave={leave}
         onDoubleClick={dbl}
       >
@@ -185,15 +205,26 @@ export function Canvas(p: CanvasProps) {
           <div className="sel" style={box(selRect, zoom)} />
         )}
         {preview && <div className="ghost" style={box(preview.rect, zoom)} />}
-        {selected && selRect && capabilities(selected.type).resize && (
+        {selected && selRect && caps?.resize && (
           <div
             className="handle"
             style={{ left: (selRect.x + selRect.w) * zoom - 22, top: (selRect.y + selRect.h) * zoom - 22 }}
-            onPointerDown={downHandle}
+            onPointerDown={downHandle("resize")}
             aria-label="Resize"
             role="separator"
           />
         )}
+        {ends &&
+          (["start", "end"] as const).map((which) => (
+            <div
+              key={which}
+              className={`handle endpoint ${which}`}
+              style={{ left: ends[which].x * zoom - 22, top: ends[which].y * zoom - 22 }}
+              onPointerDown={downHandle(which)}
+              aria-label={which === "start" ? "Line start" : "Line end"}
+              role="separator"
+            />
+          ))}
         <CursorLayer view={view} peers={p.peers} zoom={zoom} />
       </div>
       {editEl && (

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { Element } from "../../src/model/types";
-import { ColorRow, FlagToggles, ICONS, LabelField, usesLabel, type EditActions } from "./EditControls";
+import { ColorRow, FlagToggles, ICONS, LabelField, NumberSteppers, usesLabel, type EditActions } from "./EditControls";
 import type { Rect } from "./geometry";
 
 /** Floating bar (wireframe 01) anchored above the selection, or below when there is no room. */
@@ -58,6 +58,7 @@ export function PropertyBar({
     >
       {usesLabel(el) && <LabelField key={el.id} el={el} onCommit={actions.setLabel} />}
       <FlagToggles el={el} onFlags={actions.setFlags} />
+      <NumberSteppers el={el} onFlags={actions.setFlags} onSize={actions.setSize} />
       <ColorRow el={el} onFlags={actions.setFlags} />
       <span className="sep" />
       <button type="button" className="icon" aria-label="Duplicate" title="Duplicate (Ctrl+D)" onClick={actions.duplicate}>

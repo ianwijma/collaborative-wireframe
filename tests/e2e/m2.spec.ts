@@ -13,6 +13,8 @@ interface Session {
   screen: string;
   phone: boolean;
   shot: (page: Page, name: string) => Promise<void>;
+  /** round 2 screenshots: /tmp/cw-shots/r2-<project>-<name>.png */
+  shot2: (page: Page, name: string) => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -47,6 +49,9 @@ async function session(browser: Browser, testInfo: TestInfo): Promise<Session> {
     phone: testInfo.project.name === "phone",
     shot: async (page, name) => {
       await page.screenshot({ path: `${SHOTS}/m2-${testInfo.project.name}-${name}.png` });
+    },
+    shot2: async (page, name) => {
+      await page.screenshot({ path: `${SHOTS}/r2-${testInfo.project.name}-${name}.png` });
     },
     close: async () => {
       expect(errors).toEqual([]);
@@ -231,8 +236,8 @@ test("move and resize reach Bob and the model", async ({ browser }, testInfo) =>
     const r1 = (await elements(s))[0]!.rect as typeof r0;
     expect(Math.abs(r1.x - (r0.x + 40))).toBeLessThanOrEqual(8);
     expect(Math.abs(r1.y - (r0.y + 40))).toBeLessThanOrEqual(8);
-    expect(r1.x % 8).toBe(0);
-    expect(r1.y % 8).toBe(0);
+    expect(r1.x % 5).toBe(0);
+    expect(r1.y % 5).toBe(0);
     expect(r1.w).toBe(r0.w);
     expect(r1.h).toBe(r0.h);
     // Bob's overlay-free view: the art moved too (his own selection box is not involved), so check geometry via the board
@@ -413,11 +418,16 @@ test("LLM edit shows 'Claude working' and Claude's outline on both pages", async
     });
     expect(edit.rejected).toEqual([]);
     for (const p of [s.ana, s.bob]) {
-      await expect(p.locator(".chip.claude")).toHaveText("Claude working");
+      // D72: a tool call alone only counts as activity, the chip follows set_status
+      await expect(p.locator(".chip.claude")).toHaveText("Claude idle");
       await expect(p.locator(".peer-box .tag", { hasText: /^Claude$/ })).toBeVisible();
       await expect(art(p)).toContainText("From Claude");
     }
+    await s.call("set_status", { working: true });
+    for (const p of [s.ana, s.bob]) await expect(p.locator(".chip.claude")).toHaveText("Claude working");
     await s.shot(s.ana, "claude-working");
+    await s.call("set_status", { working: false });
+    for (const p of [s.ana, s.bob]) await expect(p.locator(".chip.claude")).toHaveText("Claude idle");
   } finally {
     await s.close();
   }
@@ -459,7 +469,223 @@ test("tap targets are at least 44 px", async ({ browser }, testInfo) => {
     await expect(s.ana.getByRole("textbox", { name: "Label" })).toBeVisible();
     await s.shot(s.ana, "edit-controls");
     bad.push(...(await small(s.ana, "edit controls")));
+    // zoom control with the layer list open
+    await s.ana.getByRole("button", { name: "Layers", exact: true }).click();
+    await expect(s.ana.getByRole("dialog", { name: "Layers" })).toBeVisible();
+    bad.push(...(await small(s.ana, "layer list")));
     expect(bad).toEqual([]);
+  } finally {
+    await s.close();
+  }
+});
+
+// ---- round 2 ----
+
+/** The LLM adds elements (x,y required), with the base of a fresh read. */
+async function llmAdd(s: Session, ops: Json[]): Promise<void> {
+  const read = await s.call("read_canvas", { format: "elements", screen: s.screen });
+  const res = await s.call("edit_elements", { screen: s.screen, base: read.base, summary: "add", ops });
+  expect(res.rejected).toEqual([]);
+}
+
+test("D77: the elements list has all 38 types in six groups, with search", async ({ browser }, testInfo) => {
+  const s = await session(browser, testInfo);
+  try {
+    let box = s.ana.locator(".panel");
+    if (s.phone) {
+      await s.ana.locator(".toolbar").getByRole("button", { name: "Elements" }).click();
+      box = s.ana.getByRole("dialog", { name: "Elements" });
+    }
+    await expect(box).toBeVisible();
+    await expect(box.locator("h3")).toHaveText(["Basic", "Form", "Bars", "Overlays", "Text", "Full-screen"]);
+    await expect(box.locator("button.type")).toHaveCount(38);
+    await s.shot2(s.ana, "elements-grouped");
+    await box.getByRole("searchbox", { name: "Search elements" }).fill("drop");
+    await expect(box.locator("button.type")).toHaveText(["Dropdown"]);
+    await expect(box.locator("h3")).toHaveText(["Form"]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("D73 + D76: the layer list selects a dim; zoom works on both layouts", async ({ browser }, testInfo) => {
+  const s = await session(browser, testInfo);
+  try {
+    await llmAdd(s, [
+      { op: "add", type: "btn", x: 40, y: 200, w: 160, h: 44, props: { label: "Under" } },
+      { op: "add", type: "dim", x: 0, y: 0 },
+    ]);
+    const dim = (await elements(s)).find((e) => e.type === "dim")!;
+    await expect(s.ana.locator(".art svg")).toBeVisible();
+
+    // zoom: -, %, +; % resets to fit
+    const pct = s.ana.locator(".zoom .pct");
+    await expect(pct).toBeVisible();
+    const fit = await pct.innerText();
+    const w0 = (await settledBox(s.ana, ".board")).width;
+    await s.ana.getByRole("button", { name: "Zoom in" }).click();
+    await expect(pct).not.toHaveText(fit);
+    expect((await settledBox(s.ana, ".board")).width).toBeGreaterThan(w0);
+    await s.ana.getByRole("button", { name: "Zoom out" }).click();
+    await s.ana.getByRole("button", { name: "Zoom out" }).click();
+    expect((await settledBox(s.ana, ".board")).width).toBeLessThan(w0);
+    await pct.click();
+    await expect(pct).toHaveText(fit);
+
+    // the canvas never selects a dim, the layer list does (top first)
+    const toggle = s.ana.getByRole("button", { name: "Layers", exact: true });
+    await toggle.click();
+    const list = s.ana.getByRole("dialog", { name: "Layers" });
+    await expect(list.getByRole("button")).toHaveCount(2);
+    await expect(list.getByRole("button").first()).toContainText("Dim");
+    await expect(list.getByRole("button").last()).toContainText("Under");
+    await s.shot2(s.ana, "layers");
+    await list.getByRole("button", { name: /^Dim/ }).click();
+    await expect(list).toBeHidden();
+    await expect.poll(async () => anaSelection(s)).toEqual([dim.id]);
+    await s.shot2(s.ana, "layers-selected-dim");
+  } finally {
+    await s.close();
+  }
+});
+
+test("D74: a line has two end-point handles and no corner handle", async ({ browser }, testInfo) => {
+  const s = await session(browser, testInfo);
+  try {
+    await llmAdd(s, [{ op: "add", type: "l", x: 40, y: 200, w: 200, h: 0 }]);
+    const read = await s.call("read_canvas", { format: "elements", screen: s.screen });
+    const line = read.elements[0];
+    const size = read.size as { w: number; h: number };
+    await selectEl(s, s.ana, line, size);
+    const ends = s.ana.locator(".handle.endpoint");
+    await expect(ends).toHaveCount(2);
+    await expect(s.ana.getByRole("separator", { name: "Resize" })).toHaveCount(0);
+    for (const which of ["start", "end"]) {
+      const b = await settledBox(s.ana, `.handle.endpoint.${which}`);
+      expect(b.width).toBeGreaterThanOrEqual(44);
+      expect(b.height).toBeGreaterThanOrEqual(44);
+    }
+    await s.shot2(s.ana, "line-handles");
+
+    // drag the end by +40,+40: the start stays
+    const z = (await centreOf(s.ana, size, line.rect)).zoom;
+    let hb = await settledBox(s.ana, ".handle.endpoint.end");
+    const ptr = await pointer(s, s.ana);
+    await ptr.down(hb.x + hb.width / 2, hb.y + hb.height / 2);
+    await ptr.moveTo(hb.x + hb.width / 2 + 40 * z, hb.y + hb.height / 2 + 40 * z);
+    await ptr.up();
+    await expect.poll(async () => (await elements(s))[0]!.rect.h).toBeGreaterThan(30);
+    const r1 = (await elements(s))[0]!.rect as { x: number; y: number; w: number; h: number };
+    expect(Math.abs(r1.x - 40)).toBeLessThanOrEqual(5);
+    expect(Math.abs(r1.y - 200)).toBeLessThanOrEqual(5);
+    expect(Math.abs(r1.w - 240)).toBeLessThanOrEqual(5);
+    expect(Math.abs(r1.h - 40)).toBeLessThanOrEqual(5);
+
+    // drag the end back across the start (negative w/h): the rect is normalised
+    hb = await settledBox(s.ana, ".handle.endpoint.end");
+    const p2 = await pointer(s, s.ana);
+    await p2.down(hb.x + hb.width / 2, hb.y + hb.height / 2);
+    await p2.moveTo(hb.x + hb.width / 2 - 260 * z, hb.y + hb.height / 2 - 80 * z);
+    await p2.up();
+    await expect.poll(async () => (await elements(s))[0]!.rect.x).toBeLessThan(35);
+    const r2 = (await elements(s))[0]!.rect as { x: number; y: number; w: number; h: number };
+    expect(Math.abs(r2.x - 20)).toBeLessThanOrEqual(5);
+    expect(Math.abs(r2.y - 160)).toBeLessThanOrEqual(5);
+    expect(Math.abs(r2.w - 20)).toBeLessThanOrEqual(5);
+    expect(Math.abs(r2.h - 40)).toBeLessThanOrEqual(5);
+    await s.shot2(s.ana, "line-moved");
+  } finally {
+    await s.close();
+  }
+});
+
+test("D75: steppers set .rN and the text size", async ({ browser }, testInfo) => {
+  const s = await session(browser, testInfo);
+  try {
+    await addButton(s);
+    const flags = async () => (await elements(s)).find((e) => e.type === "btn")!.props.flags as string[];
+    await s.ana.getByRole("button", { name: "Increase radius" }).click();
+    await expect.poll(flags).toContain(".r8");
+    await s.ana.getByRole("button", { name: "Increase radius" }).click();
+    await expect.poll(flags).toContain(".r10");
+    await s.ana.getByRole("button", { name: "Decrease radius" }).click();
+    await expect.poll(flags).toContain(".r8");
+    await expect(s.ana.getByRole("group", { name: "Radius" }).locator("output")).toHaveText("8");
+    await s.shot2(s.ana, "steppers");
+
+    // the phone edit sheet covers the toolbar: deselect first
+    await s.ana.keyboard.press("Escape");
+    await addFromPicker(s, s.ana, "Text");
+    await expect.poll(async () => (await elements(s)).length).toBe(2);
+    const text = async () => (await elements(s)).find((e) => e.type === "t")!;
+    await s.ana.getByRole("button", { name: "Increase size" }).click();
+    await expect.poll(async () => (await text()).props.size).toBe(16);
+    await s.ana.getByRole("button", { name: "Decrease size" }).click();
+    await expect.poll(async () => (await text()).props.size).toBe(15);
+  } finally {
+    await s.close();
+  }
+});
+
+test("D71: Shift snaps to 10 px (desktop), the default grid is 5 px", async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name === "phone", "keyboard modifier");
+  const s = await session(browser, testInfo);
+  try {
+    const { el, size } = await addButton(s);
+    await selectEl(s, s.ana, el, size);
+    const c = await centreOf(s.ana, size, el.rect);
+    await s.ana.keyboard.down("Shift");
+    const ptr = await pointer(s, s.ana);
+    await ptr.down(c.x, c.y);
+    await ptr.moveTo(c.x + 33 * c.zoom, c.y + 27 * c.zoom);
+    await ptr.up();
+    await s.ana.keyboard.up("Shift");
+    await expect.poll(async () => (await elements(s))[0]!.rect.x).not.toBe(el.rect.x);
+    const r = (await elements(s))[0]!.rect;
+    expect(r.x % 10).toBe(0);
+    expect(r.y % 10).toBe(0);
+    // Ctrl+D duplicates one grid step (5 px) off
+    await s.ana.keyboard.press("Control+d");
+    await expect.poll(async () => (await elements(s)).length).toBe(2);
+    const [a, b] = await elements(s);
+    expect(b!.rect.x - a!.rect.x).toBe(5);
+    expect(b!.rect.y - a!.rect.y).toBe(5);
+  } finally {
+    await s.close();
+  }
+});
+
+test("R2: a second finger does not leave 'is moving' stuck", async ({ browser }, testInfo) => {
+  const s = await session(browser, testInfo);
+  try {
+    const { el, size } = await addButton(s);
+    await selectEl(s, s.ana, el, size);
+    const c = await centreOf(s.ana, size, el.rect);
+    const cdp = await s.ana.context().newCDPSession(s.ana);
+    const send = (type: string, pts: Array<{ x: number; y: number; id: number }>) =>
+      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: pts });
+    const f1 = (dx: number, dy: number) => ({ x: c.x + dx, y: c.y + dy, id: 1 });
+    const f2 = { x: c.x - 4, y: c.y + 120, id: 2 };
+    await send("touchStart", [f1(0, 0)]);
+    for (let i = 1; i <= 6; i++) await send("touchMove", [f1(i * 5, i * 5)]);
+    const moving = s.bob.locator(".peer-box.moving .tag", { hasText: "Ana is moving this" });
+    await expect(moving).toBeVisible();
+    // the second finger lands and moves; the first finger's gesture goes on
+    await send("touchStart", [f1(30, 30), f2]);
+    await send("touchMove", [f1(35, 35), { ...f2, x: f2.x + 20 }]);
+    await expect(moving).toBeVisible();
+    // both fingers lift
+    await send("touchEnd", []);
+    await expect(moving).toHaveCount(0);
+    await expect.poll(async () => (await s.call("get_context")).online.find((u: Json) => u.name === "Ana").dragging).toBeNull();
+    // and the next drag works
+    const ptr = await pointer(s, s.ana);
+    const c2 = await centreOf(s.ana, size, (await elements(s))[0]!.rect);
+    await ptr.down(c2.x, c2.y);
+    await ptr.moveTo(c2.x + 20 * c2.zoom, c2.y);
+    await expect(moving).toBeVisible();
+    await ptr.up();
+    await expect(moving).toHaveCount(0);
   } finally {
     await s.close();
   }

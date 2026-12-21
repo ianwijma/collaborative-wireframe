@@ -16,7 +16,10 @@ export function isValidDocName(name: string): boolean {
   return DOC_NAME.test(name);
 }
 
-export type EditKind = "add" | "update" | "delete";
+/** R5: how many human delete records are kept for stale-base rejection */
+export const MAX_HUMAN_DELETES = 1000;
+
+export type EditKind ="add" | "update" | "delete";
 
 /** §6a rule 2: the last transaction that touched an element. */
 export interface ElementEdit {
@@ -63,6 +66,8 @@ export class HostedDoc {
   private readonly humanDeleted = new Map<string, { element: Element; edit: ElementEdit }>();
   /** per human client: what the "most recent human" ranking looks at */
   private readonly rankSig = new Map<number, string>();
+  /** keys of human deletes still tracked, oldest first; capped at MAX_HUMAN_DELETES */
+  private readonly humanDeleteKeys = new Set<string>();
   private pending = new Map<string, EditKind>();
   private pendingAuthor = "human";
   /** awareness client ids of humans, the one whose state changed last at the end */
@@ -102,11 +107,30 @@ export class HostedDoc {
         if (m) {
           this.plain.set(key, elementToPlain(m));
           this.humanDeleted.delete(key);
+          this.humanDeleteKeys.delete(key);
         } else {
           const last = this.plain.get(key);
-          if (last && isHumanAuthor(edit.author)) this.humanDeleted.set(key, { element: last, edit });
           this.plain.delete(key);
+          if (isHumanAuthor(edit.author)) {
+            // rejection needs this record (current: null); capped (R5)
+            if (last) this.humanDeleted.set(key, { element: last, edit });
+            this.humanDeleteKeys.delete(key);
+            this.humanDeleteKeys.add(key);
+          } else {
+            // an LLM delete: nothing can be stale about a gone element, drop its records (R5)
+            this.elementEdits.delete(key);
+            this.humanEdits.delete(key);
+            this.humanDeleted.delete(key);
+            this.humanDeleteKeys.delete(key);
+          }
         }
+      }
+      while (this.humanDeleteKeys.size > MAX_HUMAN_DELETES) {
+        const oldest = this.humanDeleteKeys.values().next().value as string;
+        this.humanDeleteKeys.delete(oldest);
+        this.elementEdits.delete(oldest);
+        this.humanEdits.delete(oldest);
+        this.humanDeleted.delete(oldest);
       }
       this.pending = new Map();
     });
@@ -198,7 +222,7 @@ export class HostedDoc {
    * The LLM's awareness state (own clientID, synced to every socket). Sets `activeAt` to now; `patch`
    * changes screen, variant and selection (plain ids), the rest stays as it was.
    */
-  touchLlm(patch: { screen?: string; variant?: string; selection?: string[] } = {}): void {
+  touchLlm(patch: { screen?: string; variant?: string; selection?: string[]; working?: boolean } = {}): void {
     const cur = this.sync.awareness.getLocalState() as Partial<LlmAwareness> | null;
     const next: LlmAwareness = {
       user: { ...LLM_USER },
@@ -208,6 +232,7 @@ export class HostedDoc {
       cursor: null,
       dragging: null,
       activeAt: Date.now(),
+      working: patch.working ?? cur?.working ?? false,
     };
     this.sync.awareness.setLocalState(next);
   }

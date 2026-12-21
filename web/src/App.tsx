@@ -6,6 +6,7 @@ import { fitScale } from "./fit";
 import { elementRect, stepZoom, visibleCentre } from "./geometry";
 import { useIsPhone, useSize } from "./hooks";
 import * as M from "./model";
+import { LayerList } from "./Layers";
 import { NamePrompt } from "./NamePrompt";
 import { readProfile, type Profile } from "./identity";
 import { usePeers, usePresence } from "./presence";
@@ -46,6 +47,7 @@ export function App() {
   const [zoomMode, setZoomMode] = useState<"fit" | number>("fit");
   const [panelOpen, setPanelOpen] = useState(true);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [layersOpen, setLayersOpen] = useState(false);
 
   // IW draws the canvas inside a margin; fit the whole art so the margin is never clipped
   const art = rendered.kind === "ok" ? rendered : undefined;
@@ -83,6 +85,7 @@ export function App() {
     target && selected
       ? {
           setLabel: (id, s) => M.setLabel(target, id, s),
+          setSize: (n) => M.setSize(target, selected.id, n),
           setFlags: (f) => M.setFlags(target, selected.id, f),
           duplicate: () => {
             const id = M.duplicate(target, selected.id);
@@ -135,12 +138,14 @@ export function App() {
       const r = elementRect(selected, view.size);
       const top = b.top + r.y * zoom;
       const bottom = top + r.h * zoom;
-      const visibleBottom = Math.min(a.bottom, window.innerHeight * 0.5) - 8;
+      const sheetTop = document.querySelector(".sheet.edit")?.getBoundingClientRect().top ?? window.innerHeight * 0.5;
+      // keep the resize handle (44 px, centred on the bottom-right corner) above the sheet too
+      const visibleBottom = Math.min(a.bottom, sheetTop) - 26;
       if (bottom > visibleBottom) scroller.scrollTop += Math.min(bottom - visibleBottom, Math.max(0, top - a.top - 8));
     });
     return () => cancelAnimationFrame(frame);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showEditSheet, selectedId]);
+  }, [showEditSheet, selectedId, selected?.y, selected?.h]);
 
   let body;
   if (!session) {
@@ -218,7 +223,7 @@ export function App() {
             </div>
             {showEditSheet && <div className="sheet-room" />}
           </main>
-          {!phone && view && zoom > 0 && (
+          {view && zoom > 0 && (
             <div className="zoom" role="group" aria-label="Zoom">
               <button type="button" aria-label="Zoom out" onClick={() => setZoomMode(stepZoom(zoom, -1))}>
                 -
@@ -229,7 +234,26 @@ export function App() {
               <button type="button" aria-label="Zoom in" onClick={() => setZoomMode(stepZoom(zoom, 1))}>
                 +
               </button>
+              <button
+                type="button"
+                className={`layers-btn${layersOpen ? " on" : ""}`}
+                aria-pressed={layersOpen}
+                aria-expanded={layersOpen}
+                onClick={() => setLayersOpen((o) => !o)}
+              >
+                Layers
+              </button>
             </div>
+          )}
+          {view && layersOpen && (
+            <LayerList
+              elements={view.elements}
+              selectedId={selected?.id ?? null}
+              onPick={(id) => {
+                setSelectedId(id);
+                setLayersOpen(false);
+              }}
+            />
           )}
         </div>
       </div>

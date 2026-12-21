@@ -15,7 +15,7 @@ import {
 } from "../../src/model/doc";
 import { orderAbove, orderTop } from "../../src/model/order";
 import type { Canvas, Element } from "../../src/model/types";
-import { placeCentred, type Point } from "./geometry";
+import { GRID, placeCentred, type Point, type RectWrite } from "./geometry";
 
 export interface View {
   screenId: string;
@@ -202,14 +202,32 @@ export function addElement(t: Target, type: string, centre: Point, aboveId?: str
   return id;
 }
 
-export function moveResize(t: Target, id: string, rect: { x: number; y: number; w?: number; h?: number }): void {
+/** Writes only the given fields that differ from the element (R3): a move writes x,y, a resize w,h. */
+export function moveResize(t: Target, id: string, rect: RectWrite): void {
   tx(t, (map) => {
     const m = map.get(id);
     if (!m) return;
-    m.set("x", rect.x);
-    m.set("y", rect.y);
-    if (rect.w !== undefined) m.set("w", rect.w);
-    if (rect.h !== undefined) m.set("h", rect.h);
+    for (const k of ["x", "y", "w", "h"] as const) {
+      const v = rect[k];
+      if (v !== undefined && m.get(k) !== v) m.set(k, v);
+    }
+  });
+}
+
+/** Text size (`.N`, props.size); point types get a fresh width/height estimate. */
+export function setSize(t: Target, id: string, size: number): void {
+  tx(t, (map) => {
+    const m = map.get(id);
+    if (!m) return;
+    const props = propsOf(m);
+    if (props.get("size") === size) return;
+    props.set("size", size);
+    if (getEntry(m.get("type") as string)?.kind === "point") {
+      const el = elementToPlain(m);
+      const est = estimateTextSize(el.type, el.props.label, size);
+      m.set("w", est.w);
+      m.set("h", est.h);
+    }
   });
 }
 
@@ -241,7 +259,7 @@ export function remove(t: Target, id: string): void {
   tx(t, (map) => map.delete(id));
 }
 
-/** Copy offset +8,+8, order just above the original; returns the new id. */
+/** Copy offset +5,+5 (one grid step, D71), order just above the original; returns the new id. */
 export function duplicate(t: Target, id: string): string | undefined {
   let newId: string | undefined;
   tx(t, (map) => {
@@ -254,8 +272,8 @@ export function duplicate(t: Target, id: string): string | undefined {
     const copy: Element = {
       ...src,
       id: newId,
-      x: full ? src.x : src.x + 8,
-      y: full ? src.y : src.y + 8,
+      x: full ? src.x : src.x + GRID,
+      y: full ? src.y : src.y + GRID,
       order: keyAbove(all, id),
       props: { ...src.props, flags: [...src.props.flags] },
       createdBy: `human:${t.userId}`,

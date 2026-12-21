@@ -94,6 +94,26 @@ Files: `web/src/**`, `web/index.html` if needed, new unit tests `tests/web-*.tes
 8. LLM `edit_elements` → both pages show "Claude working" and the "Claude" outline on the touched element.
 9. Tap targets ≥ 44 px for all visible buttons in both projects. Screenshots to `/tmp/cw-shots/m2-*.png`.
 
+## Round 2: PR #3 review fixes + D71–D77
+
+### Server (coder A2)
+- **R1 (HIGH)** `src/mcp/context.ts:~85`, `edit-elements.ts:~170`, `write-wf.ts:~58`: `base` is not tied to the doc. Reject any edit whose `base > doc.seq` (error "base is from another doc or the future; re-read"), and make the base checks always use the target doc's index. Test: base read on doc A (high seq) used on doc B → rejected, and a human edit on B after B's real base is still caught.
+- **R5 (LOW)** `host.ts:~57-63, ~107`: prune the edit-tracking maps: on element delete drop the non-human entries; keep only what rejection needs (the human-delete record, pruned once every connected LLM base is past it, or capped at the last 1000 deletes). Test.
+- **D72** Claude chip: new MCP tool `set_status({working: boolean, note?: string})` → LLM awareness `working: boolean` (add to `src/model/presence.ts` contract) + `activeAt`. Other tool calls only bump `activeAt`. Tool descriptions tell the LLM to call `set_status(true)` when it starts a task and `false` when done. Test.
+
+### Web (coder B2)
+- **R2 (HIGH)** `web/src/Canvas.tsx:~75, ~139`: track the gesture by `pointerId`; ignore other pointers while a gesture runs; always clear `drag.current` and awareness `dragging` on that pointer's `pointerup`/`pointercancel`/`lostpointercapture`. Unit test on the gesture logic (extract a pure state machine if needed) + e2e: two touch points → no stuck "is moving" hint.
+- **R3 (MED)** `Canvas.tsx:~131`, `model.ts:~209`: write only the fields that changed (resize from the bottom-right writes only w,h; move writes only x,y). Test.
+- **R4 (LOW)** `Canvas.tsx:~120`: clear `dragging` (and `cursor`) on unmount.
+- **D71** snap 5 px; Shift or Ctrl held during the gesture → 10 px. Duplicate offset = 5 px (one step). Keyboard: Ctrl+D still duplicates.
+- **D72** chip: "Claude working" when the LLM state has `working: true` and its `activeAt` changed < 10 s ago (local clock, as now); else "Claude idle".
+- **D73** small **layer list**: a button "Layers" (desktop: in the zoom control row / canvas corner; phone: in the bottom toolbar or top of the elements sheet) opens a list of all elements in paint order (top first, name + label); tapping one selects it. This is the only way to select `dim`/`blur`; canvas hit-test still skips them. Keep it minimal.
+- **D74** `l`/`a`: two end-point handles (start = x,y; end = x+w,y+h), 44 px hit areas; w/h may be negative. No corner handle for them.
+- **D75** number steppers (−, value, +; 44 px) for numeric flags of the type (`.rN` radius, `.nN` count, `.pN` percent 0–100 step 10) and text `size` (point types `t n h`, and `b` which has `size`): property bar and phone sheet. Absent flag = off; first + sets a sensible default (r 8, n 3, p 50). Check flag value format in the IW package's `docs/wf-language.md` and the generator (`src/wf/generate.ts`) for how `props.size` / `.rN` are stored.
+- **D76** zoom control on the phone too (same −, %, + ; % resets to fit).
+- **D77** elements panel lists all 38 catalog types, grouped (Basic, Form, Bars, Overlays, Text, Full-screen — use catalog `group` / `kind`), with search; phone sheet grid grouped the same way with headings.
+- Update e2e `tests/e2e/m2.spec.ts` for the changes (layer list selects a `dim`, line end-point drag, stepper changes `.rN`, phone zoom).
+
 ## Work split
 
 1. architect → coder A: server (section A). Parallel with 2.

@@ -8,6 +8,7 @@ import { getContext, getContextDescription, getContextShape } from "./tools/get-
 import { listElementTypesDescription, listElementTypesShape, listTypes } from "./tools/list-types.js";
 import { openCanvas, openCanvasDescription, openCanvasShape } from "./tools/open-canvas.js";
 import { readCanvas, readCanvasDescription, readCanvasShape } from "./tools/read-canvas.js";
+import { setStatus, setStatusDescription, setStatusShape } from "./tools/set-status.js";
 import { writeWf, writeWfDescription, writeWfShape } from "./tools/write-wf.js";
 
 type TextResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
@@ -52,6 +53,11 @@ export function createMcpServer(ctx: ToolContext): McpServer {
     "edit_elements",
     { description: editElementsDescription, inputSchema: editElementsShape },
     (args) => wrap(() => editElements(ctx, args)),
+  );
+  server.registerTool(
+    "set_status",
+    { description: setStatusDescription, inputSchema: setStatusShape },
+    (args) => wrap(() => setStatus(ctx, args)),
   );
   server.registerTool(
     "write_wf",

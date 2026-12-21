@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type * as Y from "yjs";
-import { addScreen, createDoc } from "../src/model/doc";
+import { addScreen, createDoc, getVariant, getVariantElements } from "../src/model/doc";
 import {
   addElement,
   duplicate,
@@ -11,6 +11,7 @@ import {
   remove,
   setFlags,
   setLabel,
+  setSize,
   stepKey,
   type Target,
 } from "../web/src/model";
@@ -39,7 +40,7 @@ describe("web model", () => {
     const txt = addElement(t, "t", centre)!;
     const nav = addElement(t, "nav", centre)!;
     const els = Object.fromEntries(readView(doc)!.elements.map((e) => [e.id, e]));
-    expect(els[btn]).toMatchObject({ type: "btn", x: 112, y: 400, w: 160, h: 44, props: { label: "Button" }, createdBy: "human:u1" });
+    expect(els[btn]).toMatchObject({ type: "btn", x: 115, y: 400, w: 160, h: 44, props: { label: "Button" }, createdBy: "human:u1" });
     expect(els[txt]).toMatchObject({ type: "t", props: { label: "Text" } });
     expect(els[txt]!.w).toBeGreaterThan(0);
     expect(els[nav]).toMatchObject({ x: 0, y: 0, w: 390, h: 52 });
@@ -91,7 +92,34 @@ describe("web model", () => {
     expect(readView(doc)!.elements[0]!.w!).toBeGreaterThan(before);
   });
 
-  it("duplicates +8,+8 just above the original with a new id", () => {
+  it("R3: a move writes only x,y and a resize only w,h", () => {
+    const { doc, t } = setup();
+    const id = addElement(t, "btn", centre)!;
+    const keys: string[][] = [];
+    const els = getVariantElements(getVariant(doc, t.screenId, t.variantId)!).get(id)!;
+    els.observe((ev) => keys.push([...ev.keysChanged].sort()));
+    moveResize(t, id, { x: 20, y: 30 });
+    moveResize(t, id, { w: 100, h: 50 });
+    moveResize(t, id, { x: 20, y: 30 }); // unchanged: no write at all
+    moveResize(t, id, { x: 25 });
+    expect(keys).toEqual([["x", "y"], ["h", "w"], ["x"]]);
+    expect(readView(doc)!.elements[0]).toMatchObject({ x: 25, y: 30, w: 100, h: 50 });
+  });
+
+  it("D75: size and `.rN` are stored as props.size and a verbatim flag", () => {
+    const { doc, t } = setup();
+    const txt = addElement(t, "t", centre)!;
+    const w0 = readView(doc)!.elements[0]!.w!;
+    setSize(t, txt, 30);
+    const el = readView(doc)!.elements[0]!;
+    expect(el.props.size).toBe(30);
+    expect(el.w!).toBeGreaterThan(w0);
+    const btn = addElement(t, "btn", centre)!;
+    setFlags(t, btn, [".s", ".r8"]);
+    expect(readView(doc)!.elements.find((e) => e.id === btn)!.props.flags).toEqual([".s", ".r8"]);
+  });
+
+  it("duplicates +5,+5 (one grid step) just above the original with a new id", () => {
     const { doc, t } = setup();
     const a = addElement(t, "btn", centre)!;
     const b = addElement(t, "in", centre)!;
@@ -99,7 +127,7 @@ describe("web model", () => {
     const els = readView(doc)!.elements;
     expect(els.map((e) => e.id)).toEqual([a, copy, b]);
     const [orig, dup] = [els[0]!, els[1]!];
-    expect(dup).toMatchObject({ type: "btn", x: orig.x + 8, y: orig.y + 8, w: orig.w, h: orig.h, props: orig.props });
+    expect(dup).toMatchObject({ type: "btn", x: orig.x + 5, y: orig.y + 5, w: orig.w, h: orig.h, props: orig.props });
     expect(dup.id).not.toBe(orig.id);
   });
 
@@ -147,12 +175,15 @@ describe("web model", () => {
     expect(down < "a0").toBe(true);
   });
 
-  it("llmStatus counts from when the activeAt value arrived locally", () => {
-    const peer = (activeAt: number, activeSeenAt: number) =>
-      ({ clientId: 1, user: { kind: "llm" }, activeAt, activeSeenAt }) as unknown as Peer;
+  it("D72: llmStatus needs working:true and an activeAt that changed under 10 s ago (local clock)", () => {
+    const peer = (activeAt: number, activeSeenAt: number, working = true) =>
+      ({ clientId: 1, user: { kind: "llm" }, activeAt, activeSeenAt, working }) as unknown as Peer;
     // the server clock is an hour behind: still "working" for 10 s after it arrived here
     expect(llmStatus([peer(1000, 5000)], 9000)).toBe("working");
     expect(llmStatus([peer(1000, 5000)], 16000)).toBe("idle");
+    // set_status(false) or a plain tool call without working: idle
+    expect(llmStatus([peer(1000, 5000, false)], 9000)).toBe("idle");
+    expect(llmStatus([{ ...peer(1000, 5000), working: undefined }], 9000)).toBe("idle");
     expect(llmStatus([], 0)).toBeUndefined();
   });
 });

@@ -1,10 +1,26 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { getEntry } from "../../src/catalog/catalog";
 import type { Element } from "../../src/model/types";
-import { booleanFlags, colorFlags, COLOR_NAMES, currentColor, FLAG_LABELS, setColorFlag, toggleFlag } from "./flags";
+import {
+  booleanFlags,
+  colorFlags,
+  COLOR_NAMES,
+  currentColor,
+  currentSize,
+  FLAG_LABELS,
+  getNum,
+  hasSize,
+  numericFlags,
+  setColorFlag,
+  setNum,
+  stepNum,
+  stepSize,
+  toggleFlag,
+} from "./flags";
 
 export interface EditActions {
   setLabel(id: string, label: string): void;
+  setSize(size: number): void;
   setFlags(flags: string[]): void;
   duplicate(): void;
   layer(dir: "up" | "down"): void;
@@ -92,6 +108,64 @@ export function FlagToggles({ el, onFlags }: { el: Element; onFlags: (f: string[
           </button>
         );
       })}
+    </div>
+  );
+}
+
+/** Number stepper: -, value, + (44 px each). `value` null shows "off". */
+export function Stepper({
+  label,
+  value,
+  onStep,
+}: {
+  label: string;
+  value: number | null;
+  onStep: (dir: 1 | -1) => void;
+}) {
+  return (
+    <div className="stepper" role="group" aria-label={label}>
+      <span className="stepper-label">{label}</span>
+      <button type="button" aria-label={`Decrease ${label.toLowerCase()}`} onClick={() => onStep(-1)}>
+        &minus;
+      </button>
+      <output aria-label={`${label} value`}>{value === null ? "off" : value}</output>
+      <button type="button" aria-label={`Increase ${label.toLowerCase()}`} onClick={() => onStep(1)}>
+        +
+      </button>
+    </div>
+  );
+}
+
+/** Steppers for the numeric flags of the type (radius, count, percent) and the text size (D75). */
+export function NumberSteppers({
+  el,
+  onFlags,
+  onSize,
+}: {
+  el: Element;
+  onFlags: (f: string[]) => void;
+  onSize: (n: number) => void;
+}) {
+  const specs = numericFlags(el.type);
+  const sized = hasSize(el.type);
+  if (specs.length === 0 && !sized) return null;
+  return (
+    <div className="steppers">
+      {specs.map((s) => (
+        <Stepper
+          key={s.key}
+          label={s.label}
+          value={getNum(el.props.flags, s.key)}
+          onStep={(dir) => onFlags(setNum(el.props.flags, s.key, stepNum(s, getNum(el.props.flags, s.key), dir)))}
+        />
+      ))}
+      {sized && (
+        <Stepper
+          label="Size"
+          value={currentSize(el.type, el.props.size)}
+          onStep={(dir) => onSize(stepSize(currentSize(el.type, el.props.size), dir))}
+        />
+      )}
     </div>
   );
 }

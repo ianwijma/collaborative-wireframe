@@ -18,6 +18,7 @@ import { isPlainFlag } from "../../wf/parse.js";
 import { orderAbove, orderTop } from "../../model/order.js";
 import type { Element, ElementProps } from "../../model/types.js";
 import {
+  checkBase,
   exposeId,
   exposedDiagnostics,
   humanEditsSince,
@@ -33,7 +34,7 @@ import {
 } from "../context.js";
 
 export const editElementsDescription =
-  'Small changes to one screen/variant, in one transaction. ops: {op:"add", type, x, y, w?, h?, layer?, props?, above_id?} | {op:"update", id, set:{x?, y?, w?, h?, layer?, props?}} | {op:"delete", id} | {op:"reorder", id, above_id?}. props = {label?, flags?: [".d", ".red"], size?}. Ids are "<screen>/<variant>/<id>" as read_canvas returns them. Valid ops are applied, invalid ones come back in `rejected` with a reason. Point types (text, note, heading) get w/h from a text estimate. Pass the `base` of your last read_canvas.';
+  'Small changes to one screen/variant, in one transaction. ops: {op:"add", type, x, y, w?, h?, layer?, props?, above_id?} | {op:"update", id, set:{x?, y?, w?, h?, layer?, props?}} | {op:"delete", id} | {op:"reorder", id, above_id?}. props = {label?, flags?: [".d", ".red"], size?}. Ids are "<screen>/<variant>/<id>" as read_canvas returns them. Valid ops are applied, invalid ones come back in `rejected` with a reason. Point types (text, note, heading) get w/h from a text estimate. Pass the `base` of your last read_canvas. Call set_status(true) when you start a task and set_status(false) when you are done.';
 
 const propsSchema = z.object({
   label: z.string().optional().describe('Text; "" clears it'),
@@ -322,6 +323,7 @@ export function editElements(
   args: { screen: string; variant?: string | undefined; base: number; summary: string; ops: EditOp[] },
 ): EditResult {
   const doc = requireDoc(ctx);
+  checkBase(doc, args.base);
   const t = resolveTarget(doc, args.screen, args.variant);
   const map = getVariantElements(t.variant);
   const size = canvasSize(getVariantCanvas(t.variant));

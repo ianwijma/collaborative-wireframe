@@ -7,7 +7,10 @@ import {
   movedPosition,
   placeCentred,
   resizedSize,
-  sameRect,
+  changedFields,
+  endpoints,
+  gridFor,
+  movedEndpoint,
   snap,
   stepZoom,
   toCanvas,
@@ -22,20 +25,26 @@ function el(id: string, type: string, x: number, y: number, extra: Partial<Eleme
 }
 
 describe("geometry", () => {
-  it("sameRect: a drag that ends where it began writes nothing", () => {
-    const b = el("a", "btn", 8, 16, { w: 100, h: 40 });
-    expect(sameRect(b, { x: 8, y: 16 })).toBe(true);
-    expect(sameRect(b, { x: 8, y: 16, w: 100, h: 40 })).toBe(true);
-    expect(sameRect(b, { x: 16, y: 16 })).toBe(false);
-    expect(sameRect(b, { x: 8, y: 16, w: 104, h: 40 })).toBe(false);
-    expect(sameRect(undefined, { x: 0, y: 0 })).toBe(false);
+  it("changedFields (R3): a drag that ends where it began writes nothing, a move only x,y", () => {
+    const b = el("a", "btn", 10, 15, { w: 100, h: 40 });
+    expect(changedFields(b, { x: 10, y: 15 })).toEqual({});
+    expect(changedFields(b, { x: 10, y: 15, w: 100, h: 40 })).toEqual({});
+    expect(changedFields(b, { x: 20, y: 15 })).toEqual({ x: 20 });
+    expect(changedFields(b, { x: 20, y: 25 })).toEqual({ x: 20, y: 25 });
+    expect(changedFields(b, { w: 105, h: 40 })).toEqual({ w: 105 });
+    expect(changedFields(undefined, { x: 0, y: 0 })).toEqual({});
   });
 
-  it("snaps to 8 px", () => {
-    expect(snap(3)).toBe(0);
-    expect(snap(5)).toBe(8);
-    expect(snap(-5)).toBe(-8);
-    expect(snap(20)).toBe(24);
+  it("snaps to 5 px, or 10 px with Shift or Ctrl (D71)", () => {
+    expect(snap(2)).toBe(0);
+    expect(snap(3)).toBe(5);
+    expect(snap(-3)).toBe(-5);
+    expect(snap(22)).toBe(20);
+    expect(snap(14, 10)).toBe(10);
+    expect(snap(16, 10)).toBe(20);
+    expect(gridFor({ shiftKey: false, ctrlKey: false })).toBe(5);
+    expect(gridFor({ shiftKey: true, ctrlKey: false })).toBe(10);
+    expect(gridFor({ shiftKey: false, ctrlKey: true })).toBe(10);
   });
 
   it("maps client <-> canvas with zoom", () => {
@@ -84,20 +93,33 @@ describe("geometry", () => {
   });
 
   it("says what may move or resize", () => {
-    expect(capabilities("btn")).toEqual({ move: true, resize: true });
-    expect(capabilities("t")).toEqual({ move: true, resize: false });
-    expect(capabilities("dim")).toEqual({ move: false, resize: false });
-    expect(capabilities("l")).toEqual({ move: true, resize: false });
+    expect(capabilities("btn")).toEqual({ move: true, resize: true, endpoints: false });
+    expect(capabilities("t")).toEqual({ move: true, resize: false, endpoints: false });
+    expect(capabilities("dim")).toEqual({ move: false, resize: false, endpoints: false });
+    expect(capabilities("l")).toEqual({ move: true, resize: false, endpoints: true });
+    expect(capabilities("a")).toEqual({ move: true, resize: false, endpoints: true });
   });
 
   it("moves and resizes snapped, never below 8x8", () => {
-    expect(movedPosition({ x: 16, y: 16 }, 5, -3)).toEqual({ x: 24, y: 16 });
-    expect(resizedSize({ x: 0, y: 0, w: 100, h: 40 }, 30, 0)).toEqual({ w: 128, h: 40 });
+    expect(movedPosition({ x: 15, y: 15 }, 6, -3)).toEqual({ x: 20, y: 10 });
+    expect(movedPosition({ x: 15, y: 15 }, 6, -3, 10)).toEqual({ x: 20, y: 10 });
+    expect(resizedSize({ x: 0, y: 0, w: 100, h: 40 }, 32, 0)).toEqual({ w: 130, h: 40 });
     expect(resizedSize({ x: 0, y: 0, w: 100, h: 40 }, -200, -200)).toEqual({ w: 8, h: 8 });
   });
 
+  it("D74: end points of a line, dragged one at a time, may cross over (negative w/h)", () => {
+    const line = { x: 20, y: 20, w: 100, h: 0 };
+    expect(endpoints(line)).toEqual({ start: { x: 20, y: 20 }, end: { x: 120, y: 20 } });
+    expect(movedEndpoint(line, "end", 33, 17)).toEqual({ x: 20, y: 20, w: 135, h: 15 });
+    // start moves, the end stays at 120,20
+    expect(movedEndpoint(line, "start", 10, 10)).toEqual({ x: 30, y: 30, w: 90, h: -10 });
+    // dragging the end back over the start gives negative sizes
+    expect(movedEndpoint(line, "end", -140, -20)).toEqual({ x: 20, y: 20, w: -40, h: -20 });
+    expect(elementRect(el("llllll", "l", 20, 20, { w: -40, h: -20 }), canvas)).toEqual({ x: -20, y: 0, w: 40, h: 20 });
+  });
+
   it("places a new box centred, snapped and inside the canvas", () => {
-    expect(placeCentred({ x: 195, y: 422 }, { w: 160, h: 44 }, canvas)).toEqual({ x: 112, y: 400 });
+    expect(placeCentred({ x: 195, y: 422 }, { w: 160, h: 44 }, canvas)).toEqual({ x: 115, y: 400 });
     expect(placeCentred({ x: 0, y: 0 }, { w: 160, h: 44 }, canvas)).toEqual({ x: 0, y: 0 });
     expect(placeCentred({ x: 390, y: 844 }, { w: 160, h: 44 }, canvas)).toEqual({ x: 230, y: 800 });
   });
