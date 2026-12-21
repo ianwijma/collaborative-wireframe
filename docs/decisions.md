@@ -70,5 +70,25 @@ Note (2026-12-21): D9–D29 are now written into docs/spec-v1.md (storage schema
 | 59 | (OQ-29) Public link (Funnel) timeout: 60 min, reset by activity; Stop any time. | docs/spec-v1.md (pending) |
 | 60 | (OQ-30) Port: fixed default 7357 (`--port` to change), fallback to the next free port. | docs/spec-v1.md (pending) |
 | 61 | (OQ-31) Funnel stops on host handover; the app shows "public link stopped". | docs/spec-v1.md (pending) |
+| 62 | (build OQ-31) Package `collaborative-wireframe`, command `cw`. | PR #2 |
+| 63 | (build OQ-32) Docs in memory only until M5; SQLite arrives with the timeline. | PR #2 |
+| 64 | (build OQ-33) Listen on all interfaces (+ token) from M2, not M6. | M2 (pending) |
+| 65 | (build OQ-34) Lock file + handover (D19) come with M6 networking. | — |
+| 66 | (build OQ-36) A new doc starts with one empty phone screen "Screen 1", **clean** style. | M2 (pending) |
+| 67 | (build OQ-37) M1 chrome: top bar (menu icon, screen name, sync chip) + canvas only. | PR #2 |
+| 68 | (build OQ-38) Random stable user id in M1; the name + colour prompt comes with presence in M2. | M2 (pending) |
+| 69 | Working style for comments: a comment on an element or area (even a vague one) → the LLM works out what to change, applies it quickly, marks the thread resolved; the thread stays visible. | spec §comments (pending) |
+| 70 | (build OQ-35) Element tracking: **area first + best-effort match**. Comments anchor primarily to the drawn area; the type/position/label matcher (tolerance 4 px on x, y, w, h) only serves edit protection (D11) and undo by author. A missed match never breaks a comment. | spec §3.1, §comments (pending) |
+| 71 | (OQ-40) Snap: 5 px by default; holding Shift or Ctrl switches to 10 px. Duplicate offset = one step. | M2 fix (pending) |
+| 72 | (OQ-41) Claude chip: the LLM signals start/stop explicitly; it falls back to idle after 10 s without MCP activity. | M2 fix (pending) |
+| 73 | (OQ-42) `dim`/`blur` are selected from a small layer list, not by clicking the canvas. | M2 fix (pending) |
+| 74 | (OQ-43) Lines and arrows get two end-point handles. | M2 fix (pending) |
+| 75 | (OQ-44) Number steppers for numeric flags (`.rN`, `.nN`, `.pN`) and text size, in the property bar and the phone sheet. | M2 fix (pending) |
+| 76 | (OQ-45) Phone gets the same zoom buttons as desktop (pinch still in M6). | M2 fix (pending) |
+| 77 | (OQ-46) Elements panel lists all 38 types, grouped, with search. | M2 fix (pending) |
+| 78 | (OQ-47) Phone edit sheet has a Duplicate / Up / Down row. | PR #3 |
+| 79 | (OQ-48) Flags use IW's names from `wf-language.md`. | PR #3 |
+| 80 | (OQ-49) Touch drag moves only an already-selected element; mouse press-drag selects + moves. | PR #3 |
+| 81 | (OQ-39) The build copies IW v0.2.0 WASM + fonts into `dist/iw`; the `file:` link is dev-only. | PR #2 |
 
 Note (2026-12-21): D40–D47 written into docs/spec-v1.md; D42 and D45 are listed under "Approved requests" in docs/iw-requirements.md.
