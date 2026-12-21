@@ -15,7 +15,7 @@ import {
   stepKey,
   type Target,
 } from "../web/src/model";
-import { llmStatus, type Peer } from "../web/src/presence";
+import { llmNote, llmStatus, type Peer } from "../web/src/presence";
 
 function setup(): { doc: Y.Doc; t: Target } {
   const doc = createDoc("t");
@@ -185,5 +185,25 @@ describe("web model", () => {
     expect(llmStatus([peer(1000, 5000, false)], 9000)).toBe("idle");
     expect(llmStatus([{ ...peer(1000, 5000), working: undefined }], 9000)).toBe("idle");
     expect(llmStatus([], 0)).toBeUndefined();
+  });
+
+  it("readView shows the wanted screen, and falls back to the first one when it is gone", () => {
+    const { doc } = setup();
+    const first = readView(doc)!;
+    const second = addScreen(doc, { name: "Second" });
+    expect(readView(doc)!.screenId).toBe(first.screenId);
+    const want = readView(doc, { screen: second.screenId, variant: second.variantId })!;
+    expect(want).toMatchObject({ screenId: second.screenId, variantId: second.variantId, screenName: "Second" });
+    expect(readView(doc, { screen: "nope", variant: "main" })!.screenId).toBe(first.screenId);
+  });
+
+  it("llmNote shows the note only while Claude is working", () => {
+    const peer = (working: boolean, note?: string) =>
+      ({ clientId: 1, user: { kind: "llm" }, activeAt: 1000, activeSeenAt: 5000, working, note }) as unknown as Peer;
+    expect(llmNote([peer(true, "drawing")], 9000)).toBe("drawing");
+    expect(llmNote([peer(true, "drawing")], 16000)).toBeUndefined(); // stopped: no activity for 10 s
+    expect(llmNote([peer(false, "drawing")], 9000)).toBeUndefined(); // idle
+    expect(llmNote([peer(true)], 9000)).toBeUndefined();
+    expect(llmNote([], 0)).toBeUndefined();
   });
 });

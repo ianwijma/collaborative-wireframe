@@ -691,6 +691,27 @@ describe("LLM presence, get_context, read_canvas scope selection", () => {
     expect(state()).toMatchObject({ user: { id: "llm" }, screen, variant: "main" });
   });
 
+  it("set_status note goes into awareness while working and is cleared when idle", async () => {
+    const { ctx, screen } = await open();
+    const doc = ctx.host.get("default")!;
+    const state = () => doc.sync.awareness.getLocalState() as Record<string, unknown>;
+    expect(state().note).toBeUndefined();
+    setStatus(ctx, { working: true, note: "  drawing the header  " });
+    expect(state().note).toBe("drawing the header");
+    // other tool calls keep it
+    editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
+    readCanvas(ctx, {});
+    expect(state().note).toBe("drawing the header");
+    // a new working without a note drops the old one
+    setStatus(ctx, { working: true });
+    expect(state().note).toBeUndefined();
+    setStatus(ctx, { working: true, note: "again" });
+    expect(state().note).toBe("again");
+    setStatus(ctx, { working: false, note: "ignored" });
+    expect(state().working).toBe(false);
+    expect("note" in state()).toBe(false);
+  });
+
   it("get_context lists humans and the LLM with exposed selections; lastHuman is the one who changed last", async () => {
     const { ctx, screen } = await open();
     const res = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
@@ -757,7 +778,7 @@ describe("LLM presence, get_context, read_canvas scope selection", () => {
 });
 
 describe("over MCP (in-memory transport)", () => {
-  it("lists the seven tools and returns small JSON text", async () => {
+  it("lists the tools and returns small JSON text", async () => {
     const ctx = createContext({ port: 0 });
     cleanup.push(() => ctx.host.close());
     const server = createMcpServer(ctx);
@@ -769,7 +790,21 @@ describe("over MCP (in-memory transport)", () => {
     });
 
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(tools).toEqual(["edit_elements", "get_context", "list_element_types", "open_canvas", "read_canvas", "set_status", "write_wf"]);
+    expect(tools).toEqual([
+      "edit_elements",
+      "get_context",
+      "list_comments",
+      "list_element_types",
+      "list_suggestions",
+      "open_canvas",
+      "read_canvas",
+      "reply_comment",
+      "set_comment_status",
+      "set_status",
+      "suggest",
+      "wait_for_comments",
+      "write_wf",
+    ]);
 
     const call = async (name: string, args: Record<string, unknown>) => {
       const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ type: string; text: string }>; isError?: boolean };

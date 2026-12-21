@@ -90,5 +90,8 @@ Note (2026-12-21): D9–D29 are now written into docs/spec-v1.md (storage schema
 | 79 | (OQ-48) Flags use IW's names from `wf-language.md`. | PR #3 |
 | 80 | (OQ-49) Touch drag moves only an already-selected element; mouse press-drag selects + moves. | PR #3 |
 | 81 | (OQ-39) The build copies IW v0.2.0 WASM + fonts into `dist/iw`; the `file:` link is dev-only. | PR #2 |
+| 82 | (OQ-50) The `set_status` note shows in the Claude chip tooltip (hover/tap); cleared on idle/stop. | PR #4 |
+| 83 | (OQ-51) Human-delete records for `base` checks: keep the last 1000 per doc. | PR #4 |
+| 84 | (OQ-52) Elements panel groups: Basic, Form, Bars, Overlays, Text, Full-screen. | PR #4 |
 
 Note (2026-12-21): D40–D47 written into docs/spec-v1.md; D42 and D45 are listed under "Approved requests" in docs/iw-requirements.md.

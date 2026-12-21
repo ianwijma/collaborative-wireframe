@@ -15,6 +15,10 @@ export interface Peer {
   activeAt: number | undefined;
   /** LLM only: set by its `set_status` tool (D72) */
   working?: boolean | undefined;
+  /** LLM only: the `note` of `set_status`, while working */
+  note?: string | undefined;
+  /** LLM only: a `wait_for_comments` call is pending (D18); read defensively */
+  listening?: boolean | undefined;
   /** when `cursor` last changed (ms), for the 10 s hide rule */
   cursorAt: number;
   /** LOCAL time (ms) at which the current `activeAt` value arrived (server and local clocks may differ) */
@@ -64,6 +68,8 @@ export function usePeers(awareness: Awareness | undefined): Peer[] {
           dragging: s.dragging ?? null,
           activeAt,
           working: "working" in s ? (s as { working?: boolean }).working === true : undefined,
+          note: typeof (s as { note?: unknown }).note === "string" ? (s as { note: string }).note : undefined,
+          listening: (s as { listening?: unknown }).listening === true,
           cursorAt: cursorAt.current.get(clientId) ?? 0,
           activeSeenAt,
         });
@@ -142,6 +148,12 @@ export function useNow(ms = 1000): number {
     return () => clearInterval(t);
   }, [ms]);
   return now;
+}
+
+/** The note of the working LLM (tooltip of its chip); undefined when it is idle, stopped or left none. */
+export function llmNote(peers: readonly Peer[], now: number): string | undefined {
+  if (llmStatus(peers, now) !== "working") return undefined;
+  return peers.find((p) => p.user.kind === "llm")?.note || undefined;
 }
 
 /** "working" when the LLM state has `working: true` and its `activeAt` changed under 10 s ago (D72); undefined when no LLM state. */

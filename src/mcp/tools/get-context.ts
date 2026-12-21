@@ -1,3 +1,4 @@
+import { readComments } from "../../model/comments.js";
 import { exposeId, requireDoc, touchLlm, type ToolContext } from "../context.js";
 
 export const getContextDescription =
@@ -49,7 +50,7 @@ export function getContext(ctx: ToolContext): ContextResult {
     doc: doc.name,
     base: doc.seq,
     online,
-    openComments: 0,
+    openComments: readComments(doc.ydoc).filter((c) => c.status !== "resolved").length,
     lastHuman: last ? { id: last.state.user.id, name: last.state.user.name } : null,
   };
 }

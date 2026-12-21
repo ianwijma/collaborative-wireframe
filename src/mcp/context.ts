@@ -1,6 +1,4 @@
 import * as Y from "yjs";
-import { canvasSize } from "../catalog/docking.js";
-import { getEntry, textBounds } from "../catalog/catalog.js";
 import type { DocHost, HostedDoc } from "../server/host.js";
 import { elementToPlain, getVariantCanvas, getVariantElements, listElements } from "../model/doc.js";
 import type { Canvas, Element } from "../model/types.js";
@@ -13,6 +11,8 @@ export interface ToolContext {
   session: string;
   /** doc of the last open_canvas */
   activeDoc?: string;
+  /** last cursor `wait_for_comments` returned in this session (per doc); the default `since` of the next call */
+  commentCursor?: { doc: string; cursor: number };
   /** stderr logger of `cw mcp`; unset in tests */
   log?: (line: string) => void;
   /** the URLs were logged already (once per process) */
@@ -103,8 +103,10 @@ export function touchLlm(
   t: Pick<Target, "doc"> & Partial<Pick<Target, "screenId" | "variantId">>,
   selection?: string[],
   working?: boolean,
+  note?: string | null,
 ): void {
   t.doc.touchLlm({
+    ...(note !== undefined ? { note } : {}),
     ...(t.screenId !== undefined ? { screen: t.screenId } : {}),
     ...(t.variantId !== undefined ? { variant: t.variantId } : {}),
     ...(selection !== undefined ? { selection } : {}),
@@ -161,25 +163,7 @@ export function resolveTarget(doc: HostedDoc, screen?: string, variant?: string)
   return { doc, screenId, variantId, variant: variantMap };
 }
 
-export interface Rect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-/** Bounding rect of an element in canvas px (lines and arrows may store a negative w/h). */
-export function rectOf(el: Element, canvas: Canvas): Rect {
-  const kind = getEntry(el.type)?.kind;
-  if (kind === "point") return textBounds(el);
-  if (kind === "full") {
-    const s = canvasSize(canvas);
-    return { x: 0, y: 0, w: el.w ?? s.w, h: el.h ?? s.h };
-  }
-  const w = el.w ?? getEntry(el.type)?.defaultSize?.w ?? 0;
-  const h = el.h ?? getEntry(el.type)?.defaultSize?.h ?? 0;
-  return { x: Math.min(el.x, el.x + w), y: Math.min(el.y, el.y + h), w: Math.abs(w), h: Math.abs(h) };
-}
+export { rectOf, type Rect } from "../model/rect.js";
 
 export interface Snapshot {
   canvas: Canvas;

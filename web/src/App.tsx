@@ -1,6 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  addReply,
+  applySuggestion,
+  createComment,
+  dismissSuggestion,
+  idsInRegion,
+  isOrphaned,
+  pinNumbers,
+  setCommentStatus,
+  type CommentStatus,
+  type RegionRect,
+} from "../../src/model/comments";
 import { artMargin, Canvas } from "./Canvas";
+import { authorOf, cardSuggestions, commentAt, notListening, threadsFor, useCommentData } from "./comments";
+import { CommentForm, CommentLayer, GhostLayer, popoverStyle } from "./Comments";
 import { ElementPicker } from "./ElementPicker";
+import { ghostView } from "./ghost";
+import { SuggestionCard, ThreadsPanel, type SuggestionActions } from "./Threads";
 import type { EditActions } from "./EditControls";
 import { fitScale } from "./fit";
 import { elementRect, stepZoom, visibleCentre } from "./geometry";
@@ -9,9 +25,9 @@ import * as M from "./model";
 import { LayerList } from "./Layers";
 import { NamePrompt } from "./NamePrompt";
 import { readProfile, type Profile } from "./identity";
-import { usePeers, usePresence } from "./presence";
+import { useNow, usePeers, usePresence, type Peer } from "./presence";
 import { PropertyBar } from "./PropertyBar";
-import { useRendered } from "./render";
+import { renderView, useRendered } from "./render";
 import { EditSheet, ElementsSheet } from "./Sheets";
 import { readSession, useSync } from "./sync";
 import { TopBar } from "./TopBar";
@@ -31,11 +47,23 @@ function typing(t: EventTarget | null): boolean {
   return t instanceof HTMLElement && t.closest("input, textarea, select, [contenteditable]") !== null;
 }
 
+/** D18: slim amber bar when Claude is not listening but a comment waits for it. */
+function ListeningBanner({ peers, comments }: { peers: Peer[]; comments: Parameters<typeof notListening>[1] }) {
+  const now = useNow(1000);
+  if (!notListening(peers, comments, now)) return null;
+  return (
+    <div className="banner" role="status">
+      Claude isn&apos;t listening. Say &quot;check comments&quot; in your chat.
+    </div>
+  );
+}
+
 export function App() {
   const [session] = useState(() => readSession());
   const [profile, setProfile] = useState<Profile | undefined>(() => readProfile());
   const { ydoc, awareness, status } = useSync(session);
-  const view = M.useView(ydoc);
+  const [want, setWant] = useState<M.ViewWant | null>(null);
+  const view = M.useView(ydoc, want);
   const rendered = useRendered(view);
   const peers = usePeers(awareness);
   const presence = usePresence(awareness, profile);
@@ -48,6 +76,18 @@ export function App() {
   const [panelOpen, setPanelOpen] = useState(true);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
+
+  // comments (M3)
+  const data = useCommentData(ydoc);
+  const now30 = useNow(30_000);
+  const [commentMode, setCommentMode] = useState(false);
+  const [draft, setDraft] = useState<RegionRect | null>(null);
+  const [threadsOpen, setThreadsOpen] = useState(false);
+  const [threadId, setThreadId] = useState<string | null>(null);
+  const [showResolved, setShowResolved] = useState(false);
+  const [ghostId, setGhostId] = useState<string | null>(null);
+  const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
+  const seenPending = useRef(new Set<string>());
 
   // IW draws the canvas inside a margin; fit the whole art so the margin is never clipped
   const art = rendered.kind === "ok" ? rendered : undefined;
@@ -99,12 +139,105 @@ export function App() {
         }
       : undefined;
 
+  // ---- comments: derived data and writes ----
+  const threads = view ? threadsFor(data.comments, view.screenId, view.variantId) : [];
+  const pins = useMemo(() => pinNumbers(data.comments), [data.comments]);
+  const elementIds = new Set(view?.elements.map((e) => e.id));
+  const orphaned = new Set(threads.filter((c) => isOrphaned(c, elementIds)).map((c) => c.id));
+  const shownThreads = threads.filter((c) => c.status !== "resolved" || showResolved || c.id === threadId);
+  const origin = profile ? `human:${profile.id}` : "human";
+  const me = profile ? authorOf(profile) : undefined;
+
+  for (const s of data.suggestions) if (s.status === "pending") seenPending.current.add(s.id);
+  const cards = view ? cardSuggestions(data.suggestions, view.screenId, view.variantId, seenPending.current, hidden) : [];
+  const ghostSugg = ghostId ? data.suggestions.find((s) => s.id === ghostId && s.status === "pending") : undefined;
+  useEffect(() => {
+    if (ghostId && data.suggestions.length > 0 && !ghostSugg) setGhostId(null);
+  }, [ghostId, ghostSugg, data.suggestions.length]);
+  const ghost = useMemo(() => {
+    if (!ydoc || !view || !ghostSugg) return undefined;
+    const g = ghostView(ydoc, view, ghostSugg);
+    if (!g) return undefined;
+    const art = renderView(g.view);
+    return art.kind === "ok" ? { art, marks: g.marks } : undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ydoc, view, ghostSugg?.id]);
+
+  const act: SuggestionActions = {
+    ghostId,
+    onToggleGhost: (id) => {
+      // a suggestion on another screen: show that screen first, or the ghost has nothing to draw on
+      const s = data.suggestions.find((x) => x.id === id);
+      if (s && view && (s.screen !== view.screenId || s.variant !== view.variantId)) {
+        setWant({ screen: s.screen, variant: s.variant });
+        setSelectedId(null);
+        setGhostId(id);
+        return;
+      }
+      setGhostId((g) => (g === id ? null : id));
+    },
+    onApply: (id) => {
+      if (ydoc && me) applySuggestion(ydoc, id, me, origin);
+      setGhostId(null);
+    },
+    onDismiss: (id) => {
+      if (ydoc && me) dismissSuggestion(ydoc, id, me, origin);
+      setGhostId(null);
+    },
+  };
+
+  const pickThread = (id: string | null) => {
+    setThreadId(id);
+    if (id) setThreadsOpen(true);
+  };
+  const leaveCommentMode = () => {
+    setCommentMode(false);
+    setDraft(null);
+  };
+  const toggleCommentMode = () => {
+    if (commentMode) return leaveCommentMode();
+    setCommentMode(true);
+    setSelectedId(null);
+    setSheetOpen(false);
+    setLayersOpen(false);
+  };
+  const toggleThreads = () => {
+    setThreadsOpen((o) => !o);
+    setThreadId(null);
+  };
+  const post = (body: string, assignee: "llm" | "human") => {
+    if (!ydoc || !view || !me || !draft) return;
+    const id = createComment(
+      ydoc,
+      {
+        screen: view.screenId,
+        variant: view.variantId,
+        region: draft,
+        elementIds: idsInRegion(view.elements, view.canvas, draft),
+        author: me,
+        body,
+        assignee,
+      },
+      origin,
+    );
+    leaveCommentMode();
+    pickThread(id);
+  };
+
+  const commentModeRef = useRef(commentMode);
+  commentModeRef.current = commentMode;
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (typing(e.target)) return;
-      if (e.key === "Escape") setSelectedId(null);
+      if (e.key === "Escape") {
+        setSelectedId(null);
+        if (commentModeRef.current) {
+          setCommentMode(false);
+          setDraft(null);
+        }
+      }
       else if (e.key === "Delete" || e.key === "Backspace") actionsRef.current?.remove();
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d" && actionsRef.current) {
         e.preventDefault();
@@ -167,7 +300,32 @@ export function App() {
         peers={peers}
         presence={presence}
         boardRef={boardRef}
+        commentMode={commentMode}
+        commentLocked={draft !== null}
+        onRegion={setDraft}
+        onTapEmpty={(pt) => {
+          const id = commentAt(shownThreads, pt);
+          if (id) pickThread(id);
+        }}
+        under={ghost && <GhostLayer art={ghost.art} marks={ghost.marks} zoom={zoom} margin={margin} />}
+        overlayExtra={
+          <CommentLayer
+            comments={shownThreads}
+            pins={pins}
+            orphaned={orphaned}
+            zoom={zoom}
+            view={view}
+            selectedId={threadId}
+            draft={draft}
+            onPick={pickThread}
+          />
+        }
       >
+        {!phone && draft && (
+          <section className="popover" role="dialog" aria-label="New comment" style={popoverStyle(draft, zoom, view.size.w)}>
+            <CommentForm onCancel={() => setDraft(null)} onPost={post} />
+          </section>
+        )}
         {!phone && selected && actions && (
           <PropertyBar
             el={selected}
@@ -184,9 +342,50 @@ export function App() {
 
   const pct = Math.round(zoom * 100);
 
+  const threadProps = {
+    threads,
+    pins,
+    orphaned,
+    suggestions: data.suggestions,
+    selectedId: threadId,
+    onSelect: pickThread,
+    showResolved,
+    onShowResolved: setShowResolved,
+    now: now30,
+    phone,
+    onReply: (id: string, body: string) => ydoc && me && addReply(ydoc, id, me, body, origin),
+    onStatus: (id: string, st: CommentStatus) => ydoc && setCommentStatus(ydoc, id, st, origin),
+    act,
+    onClose: () => {
+      setThreadsOpen(false);
+      setThreadId(null);
+    },
+  };
+
+  // phone: keep the marked region above the comment sheet
+  useEffect(() => {
+    if (!phone || !draft) return;
+    const frame = requestAnimationFrame(() => {
+      const scroller = areaRef.current;
+      const board = boardRef.current;
+      if (!scroller || !board) return;
+      const sheetTop = document.querySelector(".sheet.comment")?.getBoundingClientRect().top ?? window.innerHeight * 0.5;
+      const bottom = board.getBoundingClientRect().top + (draft.y + draft.h) * zoom;
+      if (bottom > sheetTop - 12) scroller.scrollTop += bottom - sheetTop + 12;
+    });
+    return () => cancelAnimationFrame(frame);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phone, draft]);
+
   return (
     <div className="app">
-      <TopBar screenName={view?.screenName ?? ""} status={status} peers={peers} phone={phone} />
+      <TopBar
+        screenName={view?.screenName ?? ""}
+        status={status}
+        peers={peers}
+        phone={phone}
+        hint={commentMode ? "Drag to mark an area" : undefined}
+      />
       <div className="body">
         {!phone && (
           <>
@@ -200,11 +399,21 @@ export function App() {
                 <Icon d={ICON_ELEMENTS} />
                 <span>Elements</span>
               </button>
-              <button type="button" className="tool" disabled title="Coming in M3">
+              <button
+                type="button"
+                className={`tool${commentMode ? " on" : ""}`}
+                aria-pressed={commentMode}
+                onClick={toggleCommentMode}
+              >
                 <Icon d={ICON_COMMENT} />
                 <span>Comment</span>
               </button>
-              <button type="button" className="tool" disabled title="Coming in M3">
+              <button
+                type="button"
+                className={`tool${threadsOpen ? " on" : ""}`}
+                aria-pressed={threadsOpen}
+                onClick={toggleThreads}
+              >
                 <Icon d={ICON_THREADS} />
                 <span>Threads</span>
               </button>
@@ -217,12 +426,21 @@ export function App() {
           </>
         )}
         <div className="canvas-wrap">
+          <ListeningBanner peers={peers} comments={data.comments} />
+          <div className="canvas-area">
           <main className="canvas" ref={areaRef}>
             <div className="stage" style={{ padding: `${PAD + margin.y * zoom}px ${PAD + margin.x * zoom}px` }}>
               {body}
             </div>
-            {showEditSheet && <div className="sheet-room" />}
+            {(showEditSheet || (phone && draft)) && <div className="sheet-room" />}
           </main>
+          {cards.length > 0 && (
+            <SuggestionCard
+              items={cards}
+              act={act}
+              onAck={(id) => setHidden((h) => new Set(h).add(id))}
+            />
+          )}
           {view && zoom > 0 && (
             <div className="zoom" role="group" aria-label="Zoom">
               <button type="button" aria-label="Zoom out" onClick={() => setZoomMode(stepZoom(zoom, -1))}>
@@ -255,7 +473,13 @@ export function App() {
               }}
             />
           )}
+          </div>
         </div>
+        {!phone && threadsOpen && (
+          <aside className="panel threads" aria-label="Threads">
+            <ThreadsPanel {...threadProps} />
+          </aside>
+        )}
       </div>
       {phone && (
         <nav className="toolbar" aria-label="Tools">
@@ -263,17 +487,42 @@ export function App() {
             <Icon d={ICON_ELEMENTS} />
             <span>Elements</span>
           </button>
-          <button type="button" className="tool" disabled title="Coming in M3">
+          <button
+            type="button"
+            className={`tool${commentMode ? " on" : ""}`}
+            aria-pressed={commentMode}
+            onClick={toggleCommentMode}
+          >
             <Icon d={ICON_COMMENT} />
             <span>Comment</span>
           </button>
-          <button type="button" className="tool" disabled title="Coming in M3">
+          <button type="button" className={`tool${threadsOpen ? " on" : ""}`} aria-pressed={threadsOpen} onClick={toggleThreads}>
             <Icon d={ICON_THREADS} />
             <span>Threads</span>
           </button>
         </nav>
       )}
       {phone && sheetOpen && <ElementsSheet onAdd={add} onClose={() => setSheetOpen(false)} />}
+      {phone && draft && (
+        <section className="sheet comment" role="dialog" aria-label="New comment">
+          <CommentForm onCancel={() => setDraft(null)} onPost={post} />
+        </section>
+      )}
+      {phone && threadsOpen && !draft && (
+        <>
+          <div
+            className="backdrop"
+            onClick={() => {
+              setThreadsOpen(false);
+              setThreadId(null);
+            }}
+          />
+          <section className="sheet threads" role="dialog" aria-label="Threads">
+            <div className="grab" aria-hidden="true" />
+            <ThreadsPanel {...threadProps} />
+          </section>
+        </>
+      )}
       {showEditSheet && selected && actions && <EditSheet el={selected} actions={actions} />}
       {!profile && <NamePrompt onDone={setProfile} />}
     </div>

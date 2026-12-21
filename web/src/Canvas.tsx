@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
+import type { RegionRect } from "../../src/model/comments";
 import type { Element } from "../../src/model/types";
+import { regionFromDrag, regionFromTap } from "./comments";
 import {
   capabilities,
   changedFields,
@@ -47,6 +49,17 @@ export interface CanvasProps {
   peers: Peer[];
   presence: Presence;
   boardRef: RefObject<HTMLDivElement | null>;
+  /** comment mode: a drag or tap marks a region instead of selecting/moving */
+  commentMode?: boolean;
+  /** comment mode is on but a draft is already open: ignore canvas gestures */
+  commentLocked?: boolean;
+  onRegion?: (region: RegionRect) => void;
+  /** tap on empty canvas (no element): lets the app pick a comment region */
+  onTapEmpty?: (p: Point) => void;
+  /** drawn between the art and the overlay (ghost preview) */
+  under?: ReactNode;
+  /** drawn inside the overlay (pins, regions, draft) */
+  overlayExtra?: ReactNode;
   children?: ReactNode;
 }
 
@@ -61,6 +74,12 @@ export function Canvas(p: CanvasProps) {
     setPreviewState(v);
   };
   const [editing, setEditing] = useState<string | null>(null);
+  const [rubber, setRubberState] = useState<RegionRect | null>(null);
+  const rubberRef = useRef<RegionRect | null>(null);
+  const setRubber = (v: RegionRect | null) => {
+    rubberRef.current = v;
+    setRubberState(v);
+  };
 
   // R4: never leave `dragging` or the cursor behind when the canvas goes away
   const presenceRef = useRef(p.presence);
@@ -104,6 +123,10 @@ export function Canvas(p: CanvasProps) {
   const down = (e: PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (editing) return;
+    if (p.commentMode) {
+      if (!p.commentLocked) start(e, "region", null, false);
+      return;
+    }
     const hit = hitTest(view.elements, point(e), view.size, HIT_TOLERANCE_PX / zoom);
     if (!start(e, "move", hit, hit !== null && hit === selectedId)) return;
     if (e.pointerType === "mouse" && hit && hit !== selectedId) p.onSelect(hit);
@@ -123,6 +146,11 @@ export function Canvas(p: CanvasProps) {
     const sy = e.clientY - d.start.y;
     if (!d.moved && !pastThreshold(sx, sy)) return;
     d.moved = true;
+    if (d.mode === "region") {
+      const board = p.boardRef.current!.getBoundingClientRect();
+      setRubber(regionFromDrag(toCanvas(d.start, board, zoom), point(e), view.size, gridFor(e)));
+      return;
+    }
     const el = d.hitId ? byId.get(d.hitId) : undefined;
     if (!el) return;
     const caps = capabilities(el.type);
@@ -149,6 +177,19 @@ export function Canvas(p: CanvasProps) {
     drag.current = r.gesture;
     const d = r.ended;
     if (!d) return;
+    if (d.mode === "region") {
+      const drawn = rubberRef.current;
+      setRubber(null);
+      if (cancelled) return;
+      if (d.moved && drawn) p.onRegion?.(drawn);
+      else if (!d.moved) {
+        const at = point(e);
+        const hit = hitTest(view.elements, at, view.size, HIT_TOLERANCE_PX / zoom);
+        const el = hit ? byId.get(hit) : undefined;
+        p.onRegion?.(regionFromTap(at, el ? elementRect(el, view.size) : null, view.size, gridFor(e)));
+      }
+      return;
+    }
     if (d.active) p.presence.setDragging(null);
     const pv = previewRef.current;
     if (pv && !cancelled) {
@@ -156,7 +197,10 @@ export function Canvas(p: CanvasProps) {
       if (Object.keys(changed).length > 0) p.onCommit(pv.id, changed);
     }
     setPreview(null);
-    if (!d.moved && !cancelled && d.mode === "move") p.onSelect(d.hitId);
+    if (!d.moved && !cancelled && d.mode === "move") {
+      p.onSelect(d.hitId);
+      if (!d.hitId) p.onTapEmpty?.(point(e));
+    }
   };
 
   const leave = () => p.presence.setCursor(null);
@@ -178,7 +222,11 @@ export function Canvas(p: CanvasProps) {
   const ends = selEl && caps?.endpoints ? endpoints(selEl) : undefined;
 
   return (
-    <div className="board" ref={p.boardRef} style={{ width: view.size.w * zoom, height: view.size.h * zoom }}>
+    <div
+      className={`board${p.commentMode ? " commenting" : ""}`}
+      ref={p.boardRef}
+      style={{ width: view.size.w * zoom, height: view.size.h * zoom }}
+    >
       {/* SVG comes from IW's render_svg of our own generated .wf. */}
       <div
         className="art"
@@ -190,6 +238,7 @@ export function Canvas(p: CanvasProps) {
         }}
         dangerouslySetInnerHTML={{ __html: p.art.svg }}
       />
+      {p.under}
       <div
         className="overlay"
         onPointerDown={down}
@@ -201,6 +250,8 @@ export function Canvas(p: CanvasProps) {
         onDoubleClick={dbl}
       >
         <PeerLayer view={view} peers={p.peers} zoom={zoom} />
+        {p.overlayExtra}
+        {rubber && <div className="draft" style={box(rubber, zoom)} />}
         {selected && selRect && !preview && (
           <div className="sel" style={box(selRect, zoom)} />
         )}

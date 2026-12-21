@@ -1,6 +1,6 @@
 import type { Point } from "./geometry";
 
-export type GestureMode = "move" | "resize" | "start" | "end";
+export type GestureMode = "move" | "resize" | "start" | "end" | "region";
 
 /** One pointer gesture (R2): owned by a single `pointerId` from down to up/cancel. */
 export interface Gesture {
