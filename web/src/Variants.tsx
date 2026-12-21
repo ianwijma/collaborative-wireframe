@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type * as Y from "yjs";
 import { createVariant, listScreens, pickVariants, renameVariant } from "../../src/model/structure";
+import { ACT } from "./icons";
 import { readView, useDocTick } from "./model";
 import { Confirm, NameField } from "./Pane";
 import { toggleTick, variantLetter, variantTitle } from "./structure";
@@ -143,6 +144,7 @@ export function Variants({
               ) : (
                 <div className="card-actions">
                   <button type="button" className="btn small" aria-label={`Rename ${letter}`} onClick={() => setRenaming(v.id)}>
+                    {ACT.rename}
                     Rename
                   </button>
                 </div>

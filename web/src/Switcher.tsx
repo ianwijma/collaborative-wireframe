@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ScreenInfo } from "../../src/model/structure";
 import { Confirm, NameField } from "./Pane";
+import { ACT } from "./icons";
 import { moveBefore } from "./structure";
 
 const Chevron = () => (
@@ -118,6 +119,7 @@ export function Switcher({
                   {mine === "menu" && (
                     <div className="switch-sub" role="menu" aria-label={`Actions for ${s.name}`}>
                       <button type="button" role="menuitem" className="menu-item" onClick={() => setMore({ id: s.id, kind: "rename" })}>
+                        {ACT.rename}
                         Rename
                       </button>
                       <button
@@ -129,6 +131,7 @@ export function Switcher({
                           done();
                         }}
                       >
+                        {ACT.duplicate}
                         Duplicate
                       </button>
                       <button
@@ -141,6 +144,7 @@ export function Switcher({
                           done();
                         }}
                       >
+                        {ACT.up}
                         Move up
                       </button>
                       <button
@@ -153,6 +157,7 @@ export function Switcher({
                           done();
                         }}
                       >
+                        {ACT.down}
                         Move down
                       </button>
                       <button
@@ -163,6 +168,7 @@ export function Switcher({
                         title={screens.length <= 1 ? "The last screen cannot be deleted" : undefined}
                         onClick={() => setMore({ id: s.id, kind: "delete" })}
                       >
+                        {ACT.trash}
                         Delete
                       </button>
                     </div>

@@ -3,6 +3,7 @@ import type * as Y from "yjs";
 import { deleteScreen, duplicateScreen, listScreens, renameScreen, reorderScreen } from "../../src/model/structure";
 import { readView, useDocTick } from "./model";
 import { Confirm, NameField } from "./Pane";
+import { ACT } from "./icons";
 import { moveBefore } from "./structure";
 import { Thumb } from "./Thumb";
 
@@ -87,12 +88,15 @@ export function Board({
                 mine === null && (
                   <div className="card-actions">
                     <button type="button" className="btn small" onClick={() => onOpen(s.id, s.main)}>
+                      {ACT.open}
                       Open
                     </button>
                     <button type="button" className="btn small" onClick={() => setBusy({ id: s.id, kind: "rename" })}>
+                      {ACT.rename}
                       Rename
                     </button>
                     <button type="button" className="btn small" onClick={() => run(() => duplicateScreen(doc, s.id, origin))}>
+                      {ACT.duplicate}
                       Duplicate
                     </button>
                     <button
@@ -102,6 +106,7 @@ export function Board({
                       title={screens.length <= 1 ? "The last screen cannot be deleted" : undefined}
                       onClick={() => setBusy({ id: s.id, kind: "delete" })}
                     >
+                      {ACT.trash}
                       Delete
                     </button>
                     <button
@@ -112,7 +117,7 @@ export function Board({
                       disabled={!left}
                       onClick={() => left && run(() => reorderScreen(doc, s.id, left.before, origin))}
                     >
-                      &larr;
+                      {ACT.left}
                     </button>
                     <button
                       type="button"
@@ -122,7 +127,7 @@ export function Board({
                       disabled={!right}
                       onClick={() => right && run(() => reorderScreen(doc, s.id, right.before, origin))}
                     >
-                      &rarr;
+                      {ACT.right}
                     </button>
                   </div>
                 )
