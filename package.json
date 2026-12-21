@@ -11,14 +11,15 @@
   },
   "packageManager": "pnpm@10.34.9",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build:server": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && pnpm run build:web",
+    "build:web": "vite build",
     "test": "vitest run",
     "test:e2e": "playwright test"
   },
   "dependencies": {
     "@ianwijma/instant-wireframe": "file:/home/ian/.cache/cw/instant-wireframe-v0.2.0",
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "@y/websocket-server": "^0.1.5",
     "fractional-indexing": "^4.0.0",
     "open": "^11.0.4",
     "react": "^19.3.1",

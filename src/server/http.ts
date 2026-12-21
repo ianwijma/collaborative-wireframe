@@ -1,0 +1,176 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { readFile, stat } from "node:fs/promises";
+import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer, type WebSocket } from "ws";
+import { listenOnFreePort } from "./port.js";
+
+/** What the HTTP layer needs from the doc host. */
+export interface SyncTarget {
+  has(docId: string): boolean;
+  connect(ws: WebSocket, req: IncomingMessage, docId: string): void;
+}
+
+export interface HttpOptions {
+  target: SyncTarget;
+  /** directory with the built web app (index.html at its root) */
+  webRoot?: string;
+  /** OQ-33: 127.0.0.1 in M1 */
+  bindHost?: string;
+  /** preferred port; the next free one is used when taken (D60) */
+  port: number;
+  token?: string;
+}
+
+export interface RunningHttp {
+  server: Server;
+  host: string;
+  port: number;
+  token: string;
+  close(): Promise<void>;
+}
+
+/** Default location of the built web app: `dist/web`, next to `dist/server`. */
+export function defaultWebRoot(): string {
+  return process.env.CW_WEB_ROOT ?? resolve(dirname(fileURLToPath(import.meta.url)), "..", "web");
+}
+
+export function newToken(): string {
+  return randomBytes(24).toString("base64url");
+}
+
+function tokenOk(given: string | null, expected: string): boolean {
+  if (given === null) return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".wasm": "application/wasm",
+  ".ttf": "font/ttf",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".map": "application/json; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+/** Paths loaded by index.html without the query string. */
+function isPublicAsset(pathname: string): boolean {
+  return pathname.startsWith("/assets/") || pathname.startsWith("/iw/");
+}
+
+function plain(res: ServerResponse, status: number, body: string): void {
+  res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+  res.end(body);
+}
+
+async function fileIn(root: string, pathname: string): Promise<string | undefined> {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return undefined;
+  }
+  if (decoded.includes("\0")) return undefined;
+  const full = normalize(join(root, decoded));
+  if (full !== root && !full.startsWith(root + sep)) return undefined;
+  try {
+    const s = await stat(full);
+    return s.isFile() ? full : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function serveStatic(root: string, pathname: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  let file = await fileIn(root, pathname === "/" ? "/index.html" : pathname);
+  if (!file) {
+    // assets that do not exist are a 404; any other unknown path is the app
+    if (isPublicAsset(pathname)) return plain(res, 404, "not found");
+    file = await fileIn(root, "/index.html");
+    if (!file) return plain(res, 503, "web app not built (dist/web/index.html missing)");
+  }
+  const body = await readFile(file);
+  res.writeHead(200, {
+    "content-type": MIME[extname(file).toLowerCase()] ?? "application/octet-stream",
+    "content-length": body.length,
+    "cache-control": "no-store",
+  });
+  res.end(req.method === "HEAD" ? undefined : body);
+}
+
+function refuseUpgrade(socket: import("node:stream").Duplex, status: number, text: string): void {
+  socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  socket.destroy();
+}
+
+/** HTTP + WebSocket server. Every request needs the token, except `/assets/**` and `/iw/**`. */
+export async function startHttp(opts: HttpOptions): Promise<RunningHttp> {
+  const host = opts.bindHost ?? "127.0.0.1";
+  const token = opts.token ?? newToken();
+  const root = resolve(opts.webRoot ?? defaultWebRoot());
+
+  const server = createServer((req, res) => {
+    void (async () => {
+      try {
+        const url = new URL(req.url ?? "/", "http://localhost");
+        if (req.method !== "GET" && req.method !== "HEAD") return plain(res, 405, "method not allowed");
+        if (!isPublicAsset(url.pathname) && !tokenOk(url.searchParams.get("token"), token)) {
+          return plain(res, 403, "forbidden");
+        }
+        await serveStatic(root, url.pathname, req, res);
+      } catch (e) {
+        process.stderr.write(`cw: http error: ${String(e)}\n`);
+        if (!res.headersSent) plain(res, 500, "server error");
+        else res.destroy();
+      }
+    })();
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+  server.on("upgrade", (req, socket, head) => {
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://localhost");
+    } catch {
+      return refuseUpgrade(socket, 400, "Bad Request");
+    }
+    if (!tokenOk(url.searchParams.get("token"), token)) return refuseUpgrade(socket, 403, "Forbidden");
+    const m = /^\/sync\/([^/]+)$/.exec(url.pathname);
+    if (!m) return refuseUpgrade(socket, 404, "Not Found");
+    let docId: string;
+    try {
+      docId = decodeURIComponent(m[1]!);
+    } catch {
+      return refuseUpgrade(socket, 400, "Bad Request");
+    }
+    if (!opts.target.has(docId)) return refuseUpgrade(socket, 404, "Not Found");
+    wss.handleUpgrade(req, socket, head, (ws) => opts.target.connect(ws, req, docId));
+  });
+
+  const port = await listenOnFreePort(server, host, opts.port);
+
+  return {
+    server,
+    host,
+    port,
+    token,
+    close: () =>
+      new Promise<void>((done) => {
+        for (const c of wss.clients) c.terminate();
+        wss.close();
+        server.close(() => done());
+        server.closeAllConnections();
+      }),
+  };
+}
