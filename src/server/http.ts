@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile, stat } from "node:fs/promises";
-import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { dirname, extname, join, normalize, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { listenOnFreePort } from "./port.js";
@@ -74,7 +74,12 @@ function plain(res: ServerResponse, status: number, body: string): void {
   res.end(body);
 }
 
-async function fileIn(root: string, pathname: string): Promise<string | undefined> {
+/**
+ * Decoded, normalised request path (`/assets/..%2findex.html` becomes `/index.html`). Everything
+ * after this (the token check, the file lookup) uses this one path. undefined: malformed, a NUL
+ * byte, or it climbs out of the web root.
+ */
+function cleanPath(pathname: string): string | undefined {
   let decoded: string;
   try {
     decoded = decodeURIComponent(pathname);
@@ -82,7 +87,13 @@ async function fileIn(root: string, pathname: string): Promise<string | undefine
     return undefined;
   }
   if (decoded.includes("\0")) return undefined;
-  const full = normalize(join(root, decoded));
+  const norm = posix.normalize(decoded.startsWith("/") ? decoded : `/${decoded}`);
+  if (norm === "/.." || norm.startsWith("/../")) return undefined;
+  return norm;
+}
+
+async function fileIn(root: string, pathname: string): Promise<string | undefined> {
+  const full = normalize(join(root, pathname));
   if (full !== root && !full.startsWith(root + sep)) return undefined;
   try {
     const s = await stat(full);
@@ -125,10 +136,12 @@ export async function startHttp(opts: HttpOptions): Promise<RunningHttp> {
       try {
         const url = new URL(req.url ?? "/", "http://localhost");
         if (req.method !== "GET" && req.method !== "HEAD") return plain(res, 405, "method not allowed");
-        if (!isPublicAsset(url.pathname) && !tokenOk(url.searchParams.get("token"), token)) {
+        const path = cleanPath(url.pathname);
+        if (path === undefined) return plain(res, 403, "forbidden");
+        if (!isPublicAsset(path) && !tokenOk(url.searchParams.get("token"), token)) {
           return plain(res, 403, "forbidden");
         }
-        await serveStatic(root, url.pathname, req, res);
+        await serveStatic(root, path, req, res);
       } catch (e) {
         process.stderr.write(`cw: http error: ${String(e)}\n`);
         if (!res.headersSent) plain(res, 500, "server error");

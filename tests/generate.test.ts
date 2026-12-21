@@ -3,6 +3,7 @@ import { CATALOG, listElementTypes } from "../src/catalog/catalog.js";
 import { checkWf } from "../src/iw/node.js";
 import { encodeLabel } from "../src/wf/label.js";
 import { generateWf } from "../src/wf/generate.js";
+import { parseWf } from "../src/wf/parse.js";
 import type { Element } from "../src/model/types.js";
 import { ALL_FIXTURES, TYPE_SPECS, fixture } from "./fixtures/index.js";
 
@@ -99,6 +100,15 @@ describe("label encoding", () => {
     ["end\\;", "end\\\\\\;"],
   ])("%j -> %j", (label, wf) => {
     expect(encodeLabel(label)).toBe(wf);
+  });
+
+  it("a quoted label ending in a backslash keeps its closing quote and round-trips", () => {
+    for (const label of [" a\\", " a\\\\", "\\ "]) {
+      const f = fixture("l", { preset: "phone" }, [["t", [10, 10], label]]);
+      const g = generateWf(f);
+      expect(checkWf(g.text).diagnostics, `${JSON.stringify(label)} -> ${g.text}`).toEqual([]);
+      expect(parseWf(g.text).elements[0]!.props.label, g.text).toBe(label);
+    }
   });
 
   it("encoded labels survive IW with no diagnostics", () => {

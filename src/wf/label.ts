@@ -38,7 +38,9 @@ export function encodeLabel(raw: string | undefined): string {
     return out;
   });
   const body = words.join(" ");
-  return lead || trail ? `"${body}"` : body;
+  if (!lead && !trail) return body;
+  // a trailing backslash would escape the closing quote: double it (it decodes to one backslash)
+  return `"${body.endsWith("\\") ? `${body}\\` : body}"`;
 }
 
 /** Strip one outer quote pair (wf-language 6.3): starts with `"`, ends with an unescaped `"`. */

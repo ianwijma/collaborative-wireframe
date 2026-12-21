@@ -13,6 +13,8 @@ import {
   type YElements,
 } from "../../model/doc.js";
 import { newId } from "../../model/ids.js";
+import { fmtNum } from "../../wf/generate.js";
+import { isPlainFlag } from "../../wf/parse.js";
 import { orderAbove, orderTop } from "../../model/order.js";
 import type { Element, ElementProps } from "../../model/types.js";
 import {
@@ -32,7 +34,7 @@ export const editElementsDescription =
 const propsSchema = z.object({
   label: z.string().optional().describe('Text; "" clears it'),
   flags: z.array(z.string()).optional().describe('IW flags such as ".d", ".on", ".red", ".p70"; replaces the list'),
-  size: z.number().nullable().optional().describe("Text size in px; null clears it"),
+  size: z.number().nullable().optional().describe("Text size in px (whole number); null clears it"),
 });
 
 const addOp = z.object({
@@ -74,13 +76,14 @@ export const editElementsShape = {
 
 class OpError extends Error {}
 
-const FLAG = /^\.[a-z]+\d*$/;
-
 function normalizeFlags(flags: readonly string[]): string[] {
   return flags.map((raw) => {
     const f = (raw.startsWith(".") ? raw : `.${raw}`).toLowerCase();
-    if (!FLAG.test(f) || /^\.z\d+$/.test(f)) {
-      throw new OpError(`invalid flag "${raw}" (layer is the \`layer\` field, text size is props.size)`);
+    // same vocabulary as the parser, so what is stored reads back as a flag
+    if (!isPlainFlag(f)) {
+      throw new OpError(
+        `invalid flag "${raw}": not an IW flag (layer is the \`layer\` field, text size is props.size)`,
+      );
     }
     return f;
   });
@@ -88,11 +91,41 @@ function normalizeFlags(flags: readonly string[]): string[] {
 
 type PropsInput = z.infer<typeof propsSchema>;
 
+/** CR, LF, NEL, LS, PS. */
+const LINE_BREAK = new RegExp(`[\\r\\n\\u0085${String.fromCharCode(0x2028, 0x2029)}]`);
+
+/** Rejects what `.wf` cannot hold: a label with a line break, a size that is not a whole number. */
+function checkProps(input: PropsInput | undefined): void {
+  if (input?.label !== undefined && LINE_BREAK.test(input.label)) {
+    throw new OpError("label cannot contain a line break (.wf is line based)");
+  }
+  if (typeof input?.size === "number" && (!Number.isInteger(input.size) || input.size < 0)) {
+    throw new OpError(`size must be a whole number of px, got ${input.size}`);
+  }
+}
+
 function propsFromInput(input: PropsInput | undefined): ElementProps {
+  checkProps(input);
   const props: ElementProps = { flags: normalizeFlags(input?.flags ?? []) };
   if (input?.label) props.label = input.label;
   if (typeof input?.size === "number") props.size = input.size;
   return props;
+}
+
+/** A coordinate as the generator writes it (2 decimals), so a round trip through `.wf` keeps it. */
+function coord(n: number | undefined, name: string): number | undefined {
+  if (n === undefined) return undefined;
+  if (!Number.isFinite(n)) throw new OpError(`${name} must be a finite number`);
+  return Number(fmtNum(n));
+}
+
+/** Box with x1 < x2 and y1 < y2: a negative w/h moves the origin instead. */
+function normBox(
+  x: number | undefined,
+  w: number | undefined,
+): { x: number | undefined; w: number | undefined } {
+  if (x === undefined || w === undefined || w >= 0) return { x, w };
+  return { x: Number(fmtNum(x + w)), w: -w };
 }
 
 function writeSizeEstimate(m: YElement): void {
@@ -132,13 +165,15 @@ function applyAdd(ctx: ToolContext, map: YElements, op: z.infer<typeof addOp>, t
     if (op.layer !== undefined && op.layer !== aboveLayer) throw new OpError(`above_id is on layer ${aboveLayer}, not ${op.layer}`);
     layer = aboveLayer;
   }
+  const bx = normBox(coord(op.x, "x"), coord(op.w, "w"));
+  const by = normBox(coord(op.y, "y"), coord(op.h, "h"));
   const id = newId((c) => taken.has(c));
   taken.add(id);
   const el: Element = {
     id,
     type: entry.type,
-    x: op.x,
-    y: op.y,
+    x: bx.x!,
+    y: by.x!,
     layer,
     order: "",
     props,
@@ -155,8 +190,8 @@ function applyAdd(ctx: ToolContext, map: YElements, op: z.infer<typeof addOp>, t
     el.w = canvasW.w;
     el.h = canvasW.h;
   } else {
-    el.w = op.w ?? entry.defaultSize?.w ?? 0;
-    el.h = op.h ?? entry.defaultSize?.h ?? 0;
+    el.w = bx.w ?? entry.defaultSize?.w ?? 0;
+    el.h = by.w ?? entry.defaultSize?.h ?? 0;
   }
   el.order = orderKey(map, id, aboveId);
   map.set(id, plainToElement(el));
@@ -175,11 +210,17 @@ function applyUpdate(map: YElements, op: z.infer<typeof updateOp>): string {
   if (kind === "point" && (s.w !== undefined || s.h !== undefined)) {
     throw new OpError(`${type} has no w/h; its size follows the text (set props.size)`);
   }
+  checkProps(s.props);
   const flags = s.props?.flags === undefined ? undefined : normalizeFlags(s.props.flags);
-  if (s.x !== undefined) m.set("x", s.x);
-  if (s.y !== undefined) m.set("y", s.y);
-  if (s.w !== undefined) m.set("w", s.w);
-  if (s.h !== undefined) m.set("h", s.h);
+  const curX = coord(s.x, "x") ?? (m.get("x") as number | undefined);
+  const curY = coord(s.y, "y") ?? (m.get("y") as number | undefined);
+  const bx = normBox(curX, coord(s.w, "w"));
+  const by = normBox(curY, coord(s.h, "h"));
+  // all validation is above; nothing is written before this point
+  if (s.x !== undefined || (s.w !== undefined && bx.x !== curX)) m.set("x", bx.x);
+  if (s.y !== undefined || (s.h !== undefined && by.x !== curY)) m.set("y", by.x);
+  if (bx.w !== undefined) m.set("w", bx.w);
+  if (by.w !== undefined) m.set("h", by.w);
   if (s.layer !== undefined) m.set("layer", s.layer);
   if (s.props) {
     let pm = m.get("props") as Y.Map<unknown> | undefined;

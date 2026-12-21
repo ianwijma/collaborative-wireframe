@@ -100,6 +100,19 @@ describe("HTTP token (D60, contract)", () => {
     expect((await rawGet(port, "/assets/missing.js")).status).toBe(404);
   });
 
+  it("does not serve a file through an encoded .. under /assets/ without a token", async () => {
+    const { port, token } = await startedHost();
+    for (const p of ["/assets/..%2findex.html", "/assets/..%2Findex.html", "/assets/%2e%2e%2findex.html", "/iw/..%2findex.html", "/assets/..%2f..%2f..%2fpackage.json"]) {
+      const r = await rawGet(port, p);
+      expect(r.status, p).toBe(403);
+      expect(r.body, p).not.toContain("<title>cw</title>");
+    }
+    // an encoded slash that stays inside /assets/ is still a public asset
+    expect((await rawGet(port, "/assets%2Fapp.js")).body).toBe("console.log(1)");
+    // with the token it is just the app
+    expect((await rawGet(port, `/assets/..%2findex.html?token=${token}`)).status).toBe(200);
+  });
+
   it("does not leave the web root", async () => {
     const { port, token } = await startedHost();
     // the URL parser folds the dots away: the path is /package.json, which is not a public asset

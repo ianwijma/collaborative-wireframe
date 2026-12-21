@@ -6,6 +6,7 @@ import type { Diagnostic } from "../iw/types.js";
 import {
   allIds,
   getVariant,
+  getVariantCanvas,
   getVariantElements,
   listElements,
   plainToElement,
@@ -14,7 +15,7 @@ import {
 import { newId } from "../model/ids.js";
 import type { Element, ElementProps } from "../model/types.js";
 import { formatDiagnostics } from "./diagnostics.js";
-import type { LineMapEntry } from "./generate.js";
+import { canvasLine, type LineMapEntry } from "./generate.js";
 import { matchElements } from "./match.js";
 import { parseWf, type ParsedElement, type ParsedWf } from "./parse.js";
 
@@ -126,8 +127,23 @@ function setIfDiff(m: YElement, key: string, value: number | undefined): boolean
 export function applyWf(doc: Y.Doc, screenId: string, variantId: string, text: string, origin: unknown): ApplyResult {
   const variant = getVariant(doc, screenId, variantId);
   if (!variant) throw new Error(`unknown screen/variant: ${screenId}/${variantId}`);
-  const v = validateWf(text);
-  if (!v.ok) return { ok: false, diagnostics: v.diagnostics, formatted: v.formatted };
+  // Text without a canvas line is placed on the variant's own canvas, not on the phone default:
+  // prepend the variant's canvas line (and style) so validation and parsing both see it.
+  let source = text;
+  let offset = 0;
+  if (!parseWf(text).canvasDeclared) {
+    const canvas = getVariantCanvas(variant);
+    const head = [canvasLine(canvas), ...(canvas.style ? [`style ${canvas.style}`] : [])];
+    source = `${head.join("\n")}\n${text}`;
+    offset = head.length;
+  }
+  const v = validateWf(source);
+  if (!v.ok) {
+    if (offset === 0) return { ok: false, diagnostics: v.diagnostics, formatted: v.formatted };
+    // Report lines of the LLM's own text, not of the prepended canvas head.
+    const diagnostics = v.diagnostics.map((d) => ({ ...d, line: Math.max(1, d.line - offset) }));
+    return { ok: false, diagnostics, formatted: formatDiagnostics(diagnostics) };
+  }
   const parsed = v.parsed;
 
   const elementsMap = getVariantElements(variant);

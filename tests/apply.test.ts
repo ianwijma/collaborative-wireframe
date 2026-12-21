@@ -53,6 +53,26 @@ describe("applyWf", () => {
     ["t", [20, 80], "Hello"],
   ]);
 
+  it("text without a canvas line uses the variant's canvas, not phone", () => {
+    const d = fixture("d", { preset: "desktop", style: "clean" }, [["t", [20, 20], "Hi"]]);
+    const t = docWith(d.canvas, d.elements);
+    const r = applyWf(t.doc, SCREEN, VARIANT, "nav\nb 1000 100 1200 200 Far\n", "llm:1");
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(t.canvas()).toMatchObject({ preset: "desktop", style: "clean" });
+    const nav = t.elements().find((e) => e.type === "nav")!;
+    expect(nav.w).toBe(1440);
+    expect(t.elements().find((e) => e.type === "b")).toMatchObject({ x: 1000, w: 200 });
+  });
+
+  it("reports diagnostic lines of the given text when the canvas line was added", () => {
+    const t = docWith(start.canvas, start.elements);
+    const r = applyWf(t.doc, SCREEN, VARIANT, "btn 20 20 120 60 Go\nuse x.wf\n", "llm:1");
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.diagnostics.map((d) => d.line)).toContain(2);
+    expect(r.formatted).toContain("use x.wf");
+  });
+
   it("rejects all-or-nothing: nothing changes on any diagnostic", () => {
     const t = docWith(start.canvas, start.elements);
     const before = JSON.stringify(t.elements());

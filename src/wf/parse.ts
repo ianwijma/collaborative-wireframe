@@ -94,10 +94,16 @@ function readNumbers(rest: string, count: number): { nums: number[]; rest: strin
 
 const NAMED_FLAGS = new Set(["b", "c", "r", "m", "f", "o", "d", "s", "n", "on", "x", "red", "green", "blue", "orange", "gray"]);
 
-function inFlagVocabulary(word: string): boolean {
+/** The flag words the parser (and IW) know: named flags, `.rN` `.pN` `.nN`, `.zN` (layer), `.N` (size). */
+export function inFlagVocabulary(word: string): boolean {
   if (!isFlagShaped(word)) return false;
   const body = word.slice(1);
   return /^[zrpn]\d+$/.test(body) || /^\d+$/.test(body) || NAMED_FLAGS.has(body);
+}
+
+/** A plain flag: in the vocabulary, but not a layer (`.zN`) or a text size (`.N`), which have their own fields. */
+export function isPlainFlag(word: string): boolean {
+  return inFlagVocabulary(word) && !/^\.(z\d+|\d+)$/.test(word);
 }
 
 interface LabelParts {

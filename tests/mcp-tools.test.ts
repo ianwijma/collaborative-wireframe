@@ -195,6 +195,55 @@ describe("edit_elements", () => {
     expect(readCanvas(ctx, {}).elements).toHaveLength(1);
   });
 
+  it("rejects flags the parser and IW do not know", async () => {
+    const { ctx, screen } = await open();
+    const res = editElements(ctx, {
+      screen,
+      base: 0,
+      summary: "flags",
+      ops: [
+        { op: "add", type: "t", x: 10, y: 10, props: { label: "Hi", flags: [".bold"] } },
+        { op: "add", type: "t", x: 10, y: 40, props: { label: "Hi", flags: [".12"] } },
+        { op: "add", type: "t", x: 10, y: 70, props: { label: "Hi", flags: [".red"] } },
+      ],
+    });
+    expect(res.applied.map((a) => a.index)).toEqual([2]);
+    expect(res.rejected.map((r) => r.reason)).toEqual([expect.stringMatching(/invalid flag ".bold"/), expect.stringMatching(/invalid flag ".12"/)]);
+    const text = readCanvas(ctx, {}).text;
+    expect(writeWf(ctx, { screen, base: res.base, summary: "same", text }).ok).toBe(true);
+  });
+
+  it("stores only what .wf can hold, so a round trip changes nothing", async () => {
+    const { ctx, screen } = await open();
+    const res = editElements(ctx, {
+      screen,
+      base: 0,
+      summary: "odd values",
+      ops: [
+        add("btn", 10.333, 20.666, 100.004, 40),
+        add("btn", 300, 200, -100, -40, "Back"),
+        { op: "add", type: "t", x: 10, y: 300, props: { label: "Big", size: 12.5 } },
+        { op: "add", type: "t", x: 10, y: 330, props: { label: "two\nlines" } },
+        { op: "add", type: "t", x: 10, y: 360, props: { label: "ok" } },
+      ],
+    });
+    expect(res.applied.map((a) => a.index)).toEqual([0, 1, 4]);
+    expect(res.rejected.map((r) => r.index)).toEqual([2, 3]);
+    expect(res.rejected[0]!.reason).toMatch(/size must be a whole number/);
+    expect(res.rejected[1]!.reason).toMatch(/line break/);
+    const [a, b] = readCanvas(ctx, {}).elements;
+    expect(a!.rect).toEqual({ x: 10.33, y: 20.67, w: 100, h: 40 });
+    expect(b!.rect).toEqual({ x: 200, y: 160, w: 100, h: 40 });
+    // moving with a negative w keeps the box normalised too
+    const moved = editElements(ctx, { screen, base: res.base, summary: "flip", ops: [{ op: "update", id: a!.id, set: { x: 100, w: -50, h: 7.239 } }] });
+    expect(moved.rejected).toEqual([]);
+    expect(readCanvas(ctx, {}).elements[0]!.rect).toEqual({ x: 50, y: 20.67, w: 50, h: 7.24 });
+    const text = readCanvas(ctx, {}).text;
+    const before = JSON.stringify(readCanvas(ctx, {}).elements.map((e) => e.rect));
+    expect(writeWf(ctx, { screen, base: moved.base, summary: "same", text }).ok).toBe(true);
+    expect(JSON.stringify(readCanvas(ctx, {}).elements.map((e) => e.rect))).toBe(before);
+  });
+
   it("does not bump base when everything is rejected", async () => {
     const { ctx, screen } = await open();
     const res = editElements(ctx, { screen, base: 0, summary: "none", ops: [{ op: "delete", id: "nope00" }] });
