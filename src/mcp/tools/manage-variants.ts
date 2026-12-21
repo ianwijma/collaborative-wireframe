@@ -39,7 +39,7 @@ export interface ManageVariantsResult {
 }
 
 /** D11 for structure: variants a human created after `base` were never seen by the LLM; deleting them is refused. */
-function rejectIfHumanVariants(doc: HostedDoc, base: number, screen: string, variantIds: readonly string[]): void {
+export function rejectIfHumanVariants(doc: HostedDoc, base: number, screen: string, variantIds: readonly string[]): void {
   const hit = doc.humanVariantsAddedSince(screen, variantIds, base);
   if (hit.length > 0) {
     throw new Error(

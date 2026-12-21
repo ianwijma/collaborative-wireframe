@@ -880,3 +880,55 @@ test("8: menu, board, variants, parts and .wf work from the menu; touch targets 
     await s.close();
   }
 });
+
+test("9: several screens: a deleted shown variant falls back to its own screen's main; ticks and a confirm do not follow to another screen", async ({ browser }, testInfo) => {
+  test.setTimeout(120_000);
+  const s = await session(browser, testInfo);
+  try {
+    const [first] = await screenNames(s);
+    // both screens have a variant with the id "main"
+    await s.call("manage_variants", { action: "create", screen: s.screen, summary: "first B" });
+    const two = (await s.call("manage_screens", { action: "add", name: "Second", summary: "second" })).screen as string;
+    await expect.poll(() => screenNames(s)).toEqual([first, "Second"]);
+    await llmAdd(s, [button(20, 120, "OnSecond")], { screen: two });
+    const b = (await s.call("manage_variants", { action: "create", screen: two, summary: "second B" })).variant as string;
+
+    const page = s.ana;
+    await switcher(page).click();
+    await page.getByRole("menuitem", { name: "Second", exact: true }).click();
+    await expect(switcher(page)).toHaveText(/Second - 2 of 2$/);
+    await tab(page, "B").click();
+    await expect(tab(page, "B")).toHaveAttribute("aria-selected", "true");
+
+    // the shown variant B of Second is deleted: Ana stays on Second (its main), not on the first screen
+    const base = (await read(s, { screen: two })).base;
+    await s.call("manage_variants", { action: "delete", screen: two, variant: b, base, summary: "drop B" });
+    await expect.poll(async () => ((await screensOf(s)).find((x) => x.id === two) as Json).variants.length).toBe(1);
+    await expect(switcher(page)).toHaveText(/Second - 2 of 2$/);
+    await expect(art(page)).toContainText("OnSecond");
+    await s.shot(page, "variant-deleted-stays");
+
+    // Variants view of Second: tick A and open the confirm
+    await s.call("manage_variants", { action: "create", screen: two, summary: "second C" });
+    await menuGo(page, "Variants");
+    const box = pane(s, page, "Variants", "main");
+    await expect(box).toBeVisible();
+    await expect(box.getByTestId("variant-col")).toHaveCount(2);
+    await box.getByRole("checkbox", { name: "Keep A" }).check();
+    await box.getByRole("button", { name: "Pick", exact: true }).click();
+    await expect(box.getByRole("alertdialog", { name: "Delete 1 variant?" })).toBeVisible();
+
+    // Second is deleted by someone else: the view falls back to the first screen, whose variants view starts clean
+    const fresh = (await read(s)).base;
+    await s.call("manage_screens", { action: "delete", screen: two, base: fresh, summary: "drop Second" });
+    await expect(switcher(page)).toHaveText(/ - 1 of 1$/);
+    await expect(box.getByTestId("variant-col")).toHaveCount(2);
+    await expect(box.getByRole("checkbox", { name: "Keep A" })).not.toBeChecked();
+    await expect(box.getByRole("alertdialog")).toHaveCount(0);
+    await expect(box.getByRole("button", { name: "Pick", exact: true })).toBeDisabled();
+    expect((await screensOf(s)).map((x) => x.id)).toEqual([s.screen]);
+    expect(((await screensOf(s))[0] as Json).variants).toHaveLength(2);
+  } finally {
+    await s.close();
+  }
+});

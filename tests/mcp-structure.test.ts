@@ -886,10 +886,9 @@ describe("review fixes", () => {
     expect(screens.find((s) => s.id === screen)!.variants.map((v) => v.id)).toEqual([b]);
   });
 
-  it("3: a screen that came without any variant (no shadow) is dropped; when no screen is left the default screen comes back", async () => {
+  it("3: the only screen goes and a variant-less one arrives: the deleted screen comes back (shadow), the ghost is dropped", async () => {
     const { ctx, screen } = await open();
     const host = hosted(ctx);
-    // the only screen goes and one without any variant (so without a shadow) arrives
     host.ydoc.transact(() => {
       const screens = host.ydoc.getMap<Y.Map<unknown>>("screens");
       screens.delete(screen);
@@ -899,9 +898,8 @@ describe("review fixes", () => {
       ghost.set("variants", new Y.Map<unknown>());
     }, "remote");
     const screens = listScreens(host.ydoc);
-    expect(screens).toHaveLength(1);
+    expect(screens.map((s) => s.id)).toEqual([screen]);
     expect(screens[0]).toMatchObject({ name: "Screen 1", main: "main" });
-    expect(screens[0]!.id).not.toBe(screen);
     expect(readCanvas(ctx, {}).text).toBe("phone\nstyle clean\n");
   });
 
@@ -944,5 +942,63 @@ describe("review fixes", () => {
     const doc = hosted(ctx).ydoc;
     doc.transact(() => (getVariant(doc, partContainerId(part), "@part")!.get("canvas") as Y.Map<unknown>).set("h", 200), "human:test");
     expect(readCanvas(ctx, { screen }).instances![0]!.rect).toMatchObject({ w: 390, h: 200 });
+  });
+
+  it("8: a human deleted an element inside a part after base: the stale screen text is rejected, the line does not come back as a plain element", async () => {
+    const { ctx, screen, part, text, base } = await withInstance();
+    const doc = hosted(ctx).ydoc;
+    const container = getVariant(doc, partContainerId(part), "@part")!;
+    const title = listElements(getVariantElements(container)).find((e) => e.type === "t")!;
+    doc.transact(() => getVariantElements(container).delete(title.id), "human:test");
+    const before = hosted(ctx).seq;
+    const r = writeWf(ctx, { screen, base, summary: "x", text }); // the unchanged text of the read
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.humanEdited).toEqual([`@part:${part}/@part/${title.id}`]);
+    expect(hosted(ctx).seq).toBe(before);
+    expect(readCanvas(ctx, { screen }).elements.filter((e) => !e.readOnly)).toHaveLength(0);
+    // after a fresh read the same write is fine and adds nothing
+    const fresh = writeWf(ctx, { screen, base: hosted(ctx).seq, summary: "x", text: readCanvas(ctx, { screen }).text! });
+    expect(fresh).toMatchObject({ ok: true, applied: { added: 0, deleted: 0 } });
+  });
+
+  it("9: a plain button that looks like a part line stays when the LLM removes the instance", async () => {
+    const { ctx, screen } = await open();
+    const { part } = manageParts(ctx, { action: "create", name: "Solo", summary: "x" });
+    editElements(ctx, { part, base: hosted(ctx).seq, summary: "x", ops: [add("btn", 10, 10, 100, 40, "Go")] });
+    const plain = bare(editElements(ctx, { screen, base: hosted(ctx).seq, summary: "x", ops: [add("btn", 200, 400, 100, 40, "Go")] }).newIds[0]!);
+    const inst = manageParts(ctx, { action: "place", part, screen, x: 0, y: 100, summary: "x" }).instance!;
+    const text = readCanvas(ctx, { screen }).text!;
+    expect(text).toContain("btn 10 110 110 150 Go");
+    const r = writeWf(ctx, { screen, base: hosted(ctx).seq, summary: "x", text: text.split("\n").filter((l) => l !== "btn 10 110 110 150 Go").join("\n") });
+    expect(r).toMatchObject({ ok: true, applied: { added: 0, deleted: 1 }, deleted: [inst] });
+    const after = readCanvas(ctx, { screen });
+    expect(after.instances).toBeUndefined();
+    expect(after.elements.map((e) => bare(e.id))).toEqual([plain]);
+    expect(after.elements[0]!.rect).toMatchObject({ x: 200, y: 400 });
+  });
+
+  it("10: the default screen is the first one on the board (code-unit order), not localeCompare order", async () => {
+    const { ctx, screen } = await open();
+    const second = manageScreens(ctx, { action: "add", name: "Two", summary: "x" }).screen;
+    const doc = hosted(ctx).ydoc;
+    const screens = doc.getMap<Y.Map<unknown>>("screens");
+    doc.transact(() => {
+      screens.get(screen)!.set("order", "a0");
+      screens.get(second)!.set("order", "Zz");
+    }, "human:test");
+    expect(listScreens(doc)[0]!.id).toBe(second);
+    expect(readCanvas(ctx, {}).screen).toBe(second);
+  });
+
+  it("11: deleting a screen is rejected when a human created a variant on it after base", async () => {
+    const { ctx } = await open();
+    const other = manageScreens(ctx, { action: "add", name: "Two", summary: "x" }).screen;
+    const base = hosted(ctx).seq;
+    const h = createVariant(hosted(ctx).ydoc, other, "main", {}, "human:test");
+    expect(() => manageScreens(ctx, { action: "delete", screen: other, base, summary: "x" })).toThrow(new RegExp(`created by a human after your last read: ${h}`));
+    expect(listScreens(hosted(ctx).ydoc)).toHaveLength(2);
+    manageScreens(ctx, { action: "delete", screen: other, base: hosted(ctx).seq, summary: "x" });
+    expect(listScreens(hosted(ctx).ydoc)).toHaveLength(1);
   });
 });

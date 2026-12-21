@@ -3,6 +3,7 @@ import { PRESETS } from "../../catalog/docking.js";
 import { addScreen } from "../../model/doc.js";
 import { deleteScreen, duplicateScreen, listScreens, renameScreen, reorderScreen } from "../../model/structure.js";
 import type { Canvas } from "../../model/types.js";
+import { rejectIfHumanVariants } from "./manage-variants.js";
 import { checkBase, originOf, rejectIfHumanEdited, requireDoc, resolveScreenId, touchLlm, type ToolContext } from "../context.js";
 
 export const manageScreensDescription =
@@ -90,6 +91,12 @@ export function manageScreens(
       const base = need(args.base, "base", "delete");
       checkBase(doc, base);
       rejectIfHumanEdited(doc, base, { prefixes: [`${screen}/`] });
+      rejectIfHumanVariants(
+        doc,
+        base,
+        screen,
+        (listScreens(ydoc).find((s) => s.id === screen)?.variants ?? []).map((v) => v.id),
+      );
       deleteScreen(ydoc, screen, origin);
       break;
     }

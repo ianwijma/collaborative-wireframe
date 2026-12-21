@@ -13,6 +13,7 @@ import {
   parsePartContainer,
   partContainerId,
 } from "../model/doc.js";
+import { listScreens } from "../model/structure.js";
 import type { Canvas, Element } from "../model/types.js";
 import { generateFor, type GeneratedWf } from "../wf/generate.js";
 import { diagnosticsWithElementIds, type DiagnosticWithElement } from "../wf/apply.js";
@@ -146,8 +147,8 @@ export function resolveScreenId(doc: HostedDoc, ref?: string): string {
   const screens = doc.ydoc.getMap<Y.Map<unknown>>("screens");
   let screenId: string | undefined;
   if (ref === undefined || ref === "") {
-    const sorted = [...screens.entries()].sort((a, b) => String(a[1].get("order")).localeCompare(String(b[1].get("order"))) || (a[0] < b[0] ? -1 : 1));
-    screenId = sorted[0]?.[0];
+    // the board's order (code units, ties by id), not localeCompare
+    screenId = listScreens(doc.ydoc)[0]?.id;
   } else if (screens.has(ref)) {
     screenId = ref;
   } else {

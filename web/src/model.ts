@@ -90,7 +90,8 @@ export function readView(doc: Y.Doc, want?: ViewWant | null): View | undefined {
       variantName = s?.variants.find((v) => v.id === want.variant)?.name ?? "";
     }
   } else {
-    const first = screens[0];
+    // the wanted variant is gone (deleted, picked away): stay on its screen's main; the first screen only when the screen is gone too
+    const first = (want ? screens.find((s) => s.id === want.screen) : undefined) ?? screens[0];
     if (!first) return undefined;
     screenId = first.id;
     variantId = first.main;

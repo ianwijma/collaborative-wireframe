@@ -635,6 +635,7 @@ export function App() {
           {ydoc && view && mode === "variants" && !view.partId && (
             <Pane kind="main" phone={phone} title={`Variants of ${view.screenName}`} label="Variants" onClose={() => setMode("edit")}>
               <Variants
+                key={view.screenId}
                 doc={ydoc}
                 origin={origin}
                 screenId={view.screenId}

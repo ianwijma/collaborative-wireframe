@@ -99,6 +99,82 @@ describe("item 1: two picks that delete each other's variants", () => {
   });
 });
 
+describe("two people delete different screens of a 2-screen doc at the same time", () => {
+  const snap = (doc: Y.Doc) => listScreens(doc).map((s) => ({ id: s.id, name: s.name, order: s.order, main: s.main, variants: s.variants.map((v) => v.id) }));
+
+  it("the most recently deleted screen comes back with its id, order, variants, main and element ids; not a human edit", () => {
+    const { base, a, b, c } = seed();
+    const before = snap(base).find((s) => s.id === "scr001")!;
+    const host = new HostedDoc("h", fork(base));
+    const A = fork(base);
+    const B = fork(base);
+    const C = fork(base);
+    deleteScreen(A, "scr002", "human:a");
+    deleteScreen(B, "scr001", "human:b");
+    const open = createComment(C, { screen: "scr001", variant: a, region, elementIds: [], author: bob, body: "keep me" }, "human:c");
+    pull(host.ydoc, A);
+    pull(host.ydoc, C);
+    expect(snap(host.ydoc).map((s) => s.id)).toEqual(["scr001"]);
+    pull(host.ydoc, B); // the merge leaves no screen
+    expect(snap(host.ydoc)).toEqual([before]);
+    expect([...before.variants].sort()).toEqual([a, b, c].sort());
+    expect(listElements(getVariantElements(getVariant(host.ydoc, "scr001", a)!)).map((e) => e.id).sort()).toEqual(["aaaaaa", "bbbbbb"]);
+    expect(listElements(getVariantElements(getVariant(host.ydoc, "scr001", b)!)).map((e) => e.id).sort()).toEqual(["aaaaaa", "bbbbbb"]);
+    // restored elements are a bulk copy, not human edits
+    expect(host.lastHumanEdit("scr001", a, "aaaaaa")).toBeUndefined();
+    expect(host.humanEditsUnder("scr001/", 0)).toEqual([]);
+    expect(host.humanVariantsAddedSince("scr001", [a, b, c], 0)).toEqual([]);
+    // a comment the repair did not resolve stays open
+    expect(readComments(host.ydoc).find((x) => x.id === open)?.status).toBe("open");
+  });
+
+  it("both deletes in one transaction: both screens come back", () => {
+    const { base } = seed();
+    const before = snap(base);
+    const host = new HostedDoc("h", fork(base));
+    const A = fork(base);
+    const B = fork(base);
+    deleteScreen(A, "scr002", "human:a");
+    deleteScreen(B, "scr001", "human:b");
+    host.ydoc.transact(() => {
+      pull(host.ydoc, A);
+      pull(host.ydoc, B);
+    });
+    expect(snap(host.ydoc)).toEqual(before);
+  });
+
+  it("the doc keeps working after the repair (a later delete of one of two screens is fine)", () => {
+    const { base } = seed();
+    const host = new HostedDoc("h", fork(base));
+    const A = fork(base);
+    const B = fork(base);
+    deleteScreen(A, "scr002", "human:a");
+    deleteScreen(B, "scr001", "human:b");
+    pull(host.ydoc, A);
+    pull(host.ydoc, B);
+    const screens = listScreens(host.ydoc);
+    expect(screens).toHaveLength(1);
+    expect(screens[0]!.variants.length).toBeGreaterThan(0);
+    const again = addScreen(host.ydoc, { name: "New" });
+    deleteScreen(host.ydoc, screens[0]!.id, "human:a");
+    expect(listScreens(host.ydoc).map((s) => s.id)).toEqual([again.screenId]);
+  });
+
+  it("without any shadow (nothing to bring back) the D66 default screen comes back", () => {
+    const host = new HostedDoc("h", createDoc("t", 1));
+    host.ydoc.transact(() => {
+      const ghost = new Y.Map<unknown>();
+      host.ydoc.getMap<Y.Map<unknown>>("screens").set("ghost1", ghost);
+      ghost.set("name", "Ghost");
+      ghost.set("variants", new Y.Map<unknown>());
+    }, "human:x");
+    const screens = listScreens(host.ydoc);
+    expect(screens).toHaveLength(1);
+    expect(screens[0]).toMatchObject({ name: "Screen 1", main: "main" });
+    expect(screens[0]!.id).not.toBe("ghost1");
+  });
+});
+
 describe("item 2: comments after concurrent structure changes", () => {
   it("a comment made on a variant while it is deleted moves to main as an area comment", () => {
     const { base, a, b } = seed();

@@ -184,7 +184,7 @@ export function applyWf(
   const elementsMap = getVariantElements(variant);
   const all = listElements(elementsMap);
   // OQ-61: the inlined lines of part instances are looked up first; they are never matched as plain elements
-  const inst = matchInstances(doc, all.filter((e) => e.type === PART_TYPE), parsed.elements);
+  const inst = matchInstances(doc, all.filter((e) => e.type === PART_TYPE), parsed.elements, all.filter((e) => e.type !== PART_TYPE));
   if ("rejected" in inst) {
     // a human edit inside the part explains the missing lines: report that (D11) before the part diagnostic
     guard?.([], [], inst.touchedParts);
@@ -369,6 +369,7 @@ function matchInstances(
   doc: Y.Doc,
   instances: readonly Element[],
   parsed: readonly ParsedElement[],
+  plain: readonly Element[],
 ): InstanceMatch | { rejected: Diagnostic; touchedParts: string[] } {
   const out: InstanceMatch = { consumedBy: new Map(), deleted: [], moved: new Map(), touchedParts: [] };
   const touch = (i: Element): void => {
@@ -408,12 +409,14 @@ function matchInstances(
     const exp = expected.get(i.id)!;
     const e0 = exp[0]!;
     let hit: { pairs: Array<[Element, ParsedElement]>; d: { dx: number; dy: number } } | undefined;
-    for (const p of pool) {
+    // a line the normal matcher gives to an element of the screen (same type, label, position) is that element, not a moved instance line
+    const free = pool.filter((p) => matchStageOne(plain, [p]).length === 0);
+    for (const p of free) {
       if (p.type !== e0.type || (p.props.label ?? "") !== (e0.props.label ?? "")) continue;
       const dx = r2(p.x - e0.x);
       const dy = r2(p.y - e0.y);
       if (dx === 0 && dy === 0) continue;
-      const pairs = matchStageOne(exp, pool, dx, dy);
+      const pairs = matchStageOne(exp, free, dx, dy);
       const d = pairs.length === exp.length ? uniformOffset(pairs) : undefined;
       if (d) {
         hit = { pairs, d };

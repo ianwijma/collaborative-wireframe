@@ -93,6 +93,20 @@ interface VariantShadow {
   elements: Element[];
 }
 
+/** Own fields of a screen (its variants have their own shadows). */
+interface ScreenShadow {
+  name: string;
+  order: string;
+}
+
+/** A screen a transaction deleted: what the repair needs to bring it back when the merge leaves the doc without any screen. */
+interface DeletedScreen extends ScreenShadow {
+  /** screens deleted by one transaction share a batch; a later batch is a more recent delete */
+  batch: number;
+  main: string | undefined;
+  variants: Array<{ vid: string; key: string; s: VariantShadow }>;
+}
+
 /** An LLM transaction has an origin `llm:<session>`; its comment changes make no event. */
 function isLlmOrigin(origin: unknown): boolean {
   return typeof origin === "string" && origin.startsWith("llm:");
@@ -152,6 +166,13 @@ export class HostedDoc {
   private readonly variantShadow = new Map<string, VariantShadow>();
   /** screen -> its effective main as of the last transaction that touched it */
   private readonly mainShadow = new Map<string, string>();
+  /** screen -> its name and order as of the last transaction that touched it */
+  private readonly screenShadow = new Map<string, ScreenShadow>();
+  /** the screens of the most recent delete (with their variants), to bring them back when no screen is left */
+  private readonly deletedScreens = new Map<string, DeletedScreen>();
+  private deleteBatch = 0;
+  /** comments the repair resolved (id -> screen), to open them again when it brings their screen back */
+  private readonly repairResolved = new Map<string, string>();
   /** shadows to refresh after the current transaction: variants (`<screen>/<variant>`) and screens */
   private touchedVariants = new Set<string>();
   private touchedScreens = new Set<string>();
@@ -189,7 +210,7 @@ export class HostedDoc {
     ydoc.on("afterTransaction", () => {
       // first the structure (screens without a variant, comments of gone variants), then what depends on it
       this.repairScreens();
-      repairComments(ydoc, "system");
+      this.repairCommentsTracked();
       this.markStale();
       // an apply or dismiss that raced the `stale` above or another decision: put the real status back
       reconcileSuggestions(ydoc, "system");
@@ -433,14 +454,12 @@ export class HostedDoc {
   private repairScreens(): void {
     const screens = this.ydoc.getMap<Y.Map<unknown>>("screens");
     const empty = [...screens.entries()].filter(([, s]) => ((s.get("variants") as Y.Map<unknown> | undefined)?.size ?? 0) === 0).map(([id]) => id);
-    if (empty.length === 0) return;
+    // two people deleting different screens at once can leave no screen at all
+    if (empty.length === 0 && screens.size > 0) return;
     this.ydoc.transact(() => {
       for (const id of empty) {
         const screen = screens.get(id)!;
-        const shadows = [...this.variantShadow.entries()]
-          .filter(([key]) => key.startsWith(`${id}/`))
-          .map(([key, s]) => ({ vid: key.slice(id.length + 1), key, s }))
-          .sort((a, b) => a.s.createdAt - b.s.createdAt || (a.vid < b.vid ? -1 : a.vid > b.vid ? 1 : 0));
+        const shadows = this.variantShadowsOf(id);
         if (shadows.length === 0) {
           screens.delete(id);
           continue;
@@ -450,26 +469,91 @@ export class HostedDoc {
           variants = new Y.Map<Y.Map<unknown>>();
           screen.set("variants", variants);
         }
-        for (const { vid, key, s } of shadows) {
-          const v = new Y.Map<unknown>();
-          variants.set(vid, v);
-          v.set("name", s.name);
-          v.set("parent", s.parent);
-          v.set("createdAt", s.createdAt);
-          if (s.recommended) v.set("recommended", true);
-          const canvas = new Y.Map<unknown>();
-          v.set("canvas", canvas);
-          writeCanvas(canvas, s.canvas);
-          const elements = new Y.Map<Y.Map<unknown>>();
-          v.set("elements", elements);
-          for (const el of s.elements) elements.set(el.id, plainToElement(el));
-          this.restoredAdded.set(key, this.variantAdded.get(key) ?? null);
-        }
-        const prev = this.mainShadow.get(id);
-        screen.set("main", shadows.some((x) => x.vid === prev) ? prev! : shadows[0]!.vid);
+        this.restoreVariants(variants, shadows);
+        screen.set("main", this.mainOf(this.mainShadow.get(id), shadows));
       }
-      if (screens.size === 0) addScreen(this.ydoc, { name: "Screen 1" });
+      if (screens.size === 0) this.restoreLastDeletedScreens(screens);
     }, "system");
+  }
+
+  /** The plain shadows of the variants of a screen, by (createdAt, id). */
+  private variantShadowsOf(screenId: string): Array<{ vid: string; key: string; s: VariantShadow }> {
+    return [...this.variantShadow.entries()]
+      .filter(([key]) => key.startsWith(`${screenId}/`))
+      .map(([key, s]) => ({ vid: key.slice(screenId.length + 1), key, s }))
+      .sort((a, b) => a.s.createdAt - b.s.createdAt || (a.vid < b.vid ? -1 : a.vid > b.vid ? 1 : 0));
+  }
+
+  private mainOf(prev: string | undefined, shadows: ReadonlyArray<{ vid: string }>): string {
+    return shadows.some((x) => x.vid === prev) ? prev! : shadows[0]!.vid;
+  }
+
+  private restoreVariants(variants: Y.Map<Y.Map<unknown>>, shadows: ReadonlyArray<{ vid: string; key: string; s: VariantShadow }>): void {
+    for (const { vid, key, s } of shadows) {
+      const v = new Y.Map<unknown>();
+      variants.set(vid, v);
+      v.set("name", s.name);
+      v.set("parent", s.parent);
+      v.set("createdAt", s.createdAt);
+      if (s.recommended) v.set("recommended", true);
+      const canvas = new Y.Map<unknown>();
+      v.set("canvas", canvas);
+      writeCanvas(canvas, s.canvas);
+      const elements = new Y.Map<Y.Map<unknown>>();
+      v.set("elements", elements);
+      for (const el of s.elements) elements.set(el.id, plainToElement(el));
+      this.restoredAdded.set(key, this.variantAdded.get(key) ?? null);
+    }
+  }
+
+  /**
+   * The doc has no screen left. The screens the last delete removed come back (ids, order, variants, main, element ids),
+   * the ones this very transaction deleted first; the D66 default screen only when there is nothing to bring back.
+   */
+  private restoreLastDeletedScreens(screens: Y.Map<Y.Map<unknown>>): void {
+    let gone: Array<{ id: string; meta: ScreenShadow; main: string | undefined; variants: DeletedScreen["variants"] }> = [...this.screenShadow]
+      .filter(([id]) => !screens.has(id))
+      .map(([id, meta]) => ({ id, meta, main: this.mainShadow.get(id), variants: this.variantShadowsOf(id) }))
+      .filter((d) => d.variants.length > 0);
+    if (gone.length === 0) {
+      const last = Math.max(0, ...[...this.deletedScreens.values()].map((d) => d.batch));
+      gone = [...this.deletedScreens]
+        .filter(([, d]) => d.batch === last)
+        .map(([id, d]) => ({ id, meta: { name: d.name, order: d.order }, main: d.main, variants: d.variants }));
+    }
+    if (gone.length === 0) {
+      addScreen(this.ydoc, { name: "Screen 1" });
+      return;
+    }
+    const comments = this.ydoc.getMap<Y.Map<unknown>>("comments");
+    for (const d of gone) {
+      const screen = new Y.Map<unknown>();
+      screens.set(d.id, screen);
+      screen.set("name", d.meta.name);
+      screen.set("order", d.meta.order);
+      screen.set("main", this.mainOf(d.main, d.variants));
+      const variants = new Y.Map<Y.Map<unknown>>();
+      screen.set("variants", variants);
+      this.restoreVariants(variants, d.variants);
+      // comments only the repair resolved are open again; the ones a person resolved stay resolved
+      for (const [cid, sid] of [...this.repairResolved]) {
+        if (sid !== d.id) continue;
+        this.repairResolved.delete(cid);
+        const m = comments.get(cid);
+        if (m?.get("status") === "resolved") {
+          m.set("status", "open");
+          m.set("updatedAt", Date.now());
+        }
+      }
+    }
+  }
+
+  /** `repairComments`, remembering which comments it resolved (their screen or part was gone). */
+  private repairCommentsTracked(): void {
+    const comments = this.ydoc.getMap<Y.Map<unknown>>("comments");
+    const open = [...comments].filter(([, m]) => m.get("status") !== "resolved").map(([id, m]) => [id, String(m.get("screen"))] as const);
+    if (!repairComments(this.ydoc, "system")) return;
+    for (const [id, screen] of open) if (comments.get(id)?.get("status") === "resolved") this.repairResolved.set(id, screen);
   }
 
   private snapshotVariant(variant: Y.Map<unknown>): VariantShadow {
@@ -490,6 +574,20 @@ export class HostedDoc {
     const touchedScreens = this.touchedScreens;
     this.touchedVariants = new Set();
     this.touchedScreens = new Set();
+    // screens this transaction deleted: keep their plain copy (the last delete is what the repair brings back)
+    let batch: number | undefined;
+    for (const id of touchedScreens) {
+      if (screens.has(id)) {
+        this.deletedScreens.delete(id);
+        continue;
+      }
+      const meta = this.screenShadow.get(id);
+      const shadows = this.variantShadowsOf(id);
+      if (!meta || shadows.length === 0) continue;
+      batch ??= ++this.deleteBatch;
+      this.deletedScreens.set(id, { ...meta, batch, main: this.mainShadow.get(id), variants: shadows });
+    }
+    if (batch !== undefined) for (const [id, d] of this.deletedScreens) if (d.batch < batch) this.deletedScreens.delete(id);
     for (const key of touchedVariants) {
       const [s, v] = key.split("/") as [string, string];
       const variant = getVariant(this.ydoc, s, v);
@@ -502,7 +600,13 @@ export class HostedDoc {
       for (const key of [...this.variantShadow.keys()]) {
         if (key.startsWith(`${id}/`) && !variants?.has(key.slice(id.length + 1))) this.variantShadow.delete(key);
       }
-      if (!screen || !variants) {
+      if (!screen) {
+        this.screenShadow.delete(id);
+        this.mainShadow.delete(id);
+        continue;
+      }
+      this.screenShadow.set(id, { name: String(screen.get("name") ?? ""), order: String(screen.get("order") ?? "") });
+      if (!variants) {
         this.mainShadow.delete(id);
         continue;
       }

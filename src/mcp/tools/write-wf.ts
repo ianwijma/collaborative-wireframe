@@ -4,7 +4,7 @@ import { commentExists } from "../../model/comments.js";
 import { applyWf } from "../../wf/apply.js";
 import { matchElements, matchStageOne } from "../../wf/match.js";
 import { PART_TYPE } from "../../catalog/catalog.js";
-import { getVariantElements, listElements } from "../../model/doc.js";
+import { PART_VARIANT, getVariantElements, listElements, partContainerId } from "../../model/doc.js";
 import type * as Y from "yjs";
 import {
   HumanEditedError,
@@ -87,6 +87,20 @@ export function humanGuard(t: Target, base: number): WfGuard {
       const lines = listElements(getVariantElements(part)).filter((e) => e.type !== PART_TYPE);
       if (lines.length > 0 && matchStageOne(lines, added, g.element.x, g.element.y).length === lines.length) {
         edited.push({ id: exposeId(t, g.element.id), current: null, editedBy: g.edit.author, seq: g.edit.seq, kind: "delete" });
+      }
+    }
+    // an element a human deleted inside a part: the stale text still has its line, and next to the (shorter) instance
+    // it would come back as a plain screen element (D11)
+    if (added.length > 0) {
+      for (const inst of listElements(getVariantElements(t.variant)).filter((e) => e.type === PART_TYPE)) {
+        const partId = String(inst.props.partId);
+        const deleted = t.doc.humanDeletedSince(partContainerId(partId), PART_VARIANT, base);
+        for (const [el] of matchStageOne(deleted.map((g) => g.element), added, inst.x, inst.y)) {
+          const id = `${partContainerId(partId)}/${PART_VARIANT}/${el.id}`;
+          if (edited.some((x) => x.id === id)) continue;
+          const g = deleted.find((x) => x.element.id === el.id)!;
+          edited.push({ id, current: null, editedBy: g.edit.author, seq: g.edit.seq, kind: "delete" });
+        }
       }
     }
     if (edited.length > 0) throw new HumanEditedError(edited);
