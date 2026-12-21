@@ -148,6 +148,111 @@ describe("comment events (§6.1)", () => {
   });
 });
 
+/** A second doc that starts as a copy of the host's: it plays a browser tab. Its clientID picks who wins a Yjs tie. */
+function peerDoc(doc: HostedDoc, clientID: number): Y.Doc {
+  const peer = new Y.Doc();
+  Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc.ydoc));
+  peer.clientID = clientID;
+  cleanup.push(() => peer.destroy());
+  return peer;
+}
+
+/** Both directions, twice: the host's repairs (origin `system`) reach the peer too. */
+function sync(a: Y.Doc, b: Y.Doc): void {
+  for (let i = 0; i < 2; i++) {
+    Y.applyUpdate(b, Y.encodeStateAsUpdate(a, Y.encodeStateVector(b)), "remote");
+    Y.applyUpdate(a, Y.encodeStateAsUpdate(b, Y.encodeStateVector(a)), "remote");
+  }
+}
+
+// a low and a high clientID: both orders in which Yjs can settle a concurrent write
+const IDS = [1, 2 ** 30] as const;
+
+describe("races between two docs (§6.1)", () => {
+  it.each(IDS)("a concurrent human reply is not lost whatever the order (client %i)", async (cid) => {
+    const { ctx, doc, screen } = await open();
+    const id = comment(doc, screen);
+    const peer = peerDoc(doc, cid);
+    const cursor = doc.commentCursor;
+    // Claude replies on the host at the same moment as a human on the peer
+    replyComment(ctx, { comment_id: id, body: "working on it" });
+    addReply(peer, id, ana, "also make it red", "human:ana");
+    sync(doc.ydoc, peer);
+    const replies = readComments(doc.ydoc)[0]!.replies;
+    expect(replies.map((r) => r.body).sort()).toEqual(["also make it red", "working on it"]);
+    // the human reply made an event, even when Yjs put it before Claude's
+    expect(kinds(doc, cursor)).toEqual(["reply"]);
+    expect(readComments(peer)[0]!.replies).toHaveLength(2);
+  });
+
+  it.each(IDS)("a human reply on a thread Claude resolved at the same moment reopens it (client %i)", async (cid) => {
+    const { doc, screen } = await open();
+    const id = comment(doc, screen);
+    const peer = peerDoc(doc, cid);
+    const cursor = doc.commentCursor;
+    setCommentStatus(doc.ydoc, id, "resolved", "llm:x");
+    addReply(peer, id, ana, "not done yet", "human:ana");
+    sync(doc.ydoc, peer);
+    expect(readComments(doc.ydoc)[0]!.status).toBe("open");
+    expect(readComments(peer)[0]!.status).toBe("open");
+    // one thing for Claude to look at: the thread is back, not a lost reply
+    expect(kinds(doc, cursor)).toEqual(["reopened"]);
+  });
+
+  it.each(IDS)("an apply racing a human edit of the element stays applied (client %i)", async (cid) => {
+    const { ctx, doc, screen } = await open();
+    const a = addButton(ctx, screen);
+    const sid = (suggest(ctx, { base: doc.seq, summary: "move", ops: [{ op: "update", id: a.id, set: { x: 80 } }] }) as { suggestion_id: string })
+      .suggestion_id;
+    const peer = peerDoc(doc, cid);
+    // the peer applies; at the same moment someone edits the element on the host (-> stale)
+    expect(applySuggestion(peer, sid, ana, "human:ana")).toBe("applied");
+    const map = getVariantElements(getVariant(doc.ydoc, screen, "main")!);
+    doc.ydoc.transact(() => map.get(a.bare)!.set("y", 300), "human:bob");
+    expect(readSuggestions(doc.ydoc)[0]!.status).toBe("stale");
+    sync(doc.ydoc, peer);
+    for (const d of [doc.ydoc, peer]) {
+      const s = readSuggestions(d)[0]!;
+      expect(s.status).toBe("applied");
+      expect(s.decidedBy?.id).toBe("u-ana");
+      expect(getVariantElements(getVariant(d, screen, "main")!).get(a.bare)!.get("x")).toBe(80);
+    }
+    // Claude learns that it was applied (the stale event came first, from the edit alone)
+    expect(kinds(doc).at(-1)).toBe("suggestion_applied");
+    const r = await waitForComments(ctx, { since: 0, timeout_s: 1 });
+    expect(r.events.at(-1)).toMatchObject({ kind: "suggestion_applied" });
+  });
+
+  it.each(IDS)("an apply racing a dismiss stays applied: its ops are in the doc (client %i)", async (cid) => {
+    const { ctx, doc, screen } = await open();
+    const a = addButton(ctx, screen);
+    const sid = (suggest(ctx, { base: doc.seq, summary: "move", ops: [{ op: "update", id: a.id, set: { x: 80 } }] }) as { suggestion_id: string })
+      .suggestion_id;
+    const peer = peerDoc(doc, cid);
+    applySuggestion(peer, sid, ana, "human:ana");
+    dismissSuggestion(doc.ydoc, sid, { id: "u-bob", name: "Bob", kind: "human" }, "human:bob");
+    sync(doc.ydoc, peer);
+    for (const d of [doc.ydoc, peer]) {
+      expect(readSuggestions(d)[0]!.status).toBe("applied");
+      expect(getVariantElements(getVariant(d, screen, "main")!).get(a.bare)!.get("x")).toBe(80);
+    }
+  });
+
+  it.each(IDS)("a dismiss racing a human edit stays dismissed, not stale (client %i)", async (cid) => {
+    const { ctx, doc, screen } = await open();
+    const a = addButton(ctx, screen);
+    const sid = (suggest(ctx, { base: doc.seq, summary: "move", ops: [{ op: "update", id: a.id, set: { x: 80 } }] }) as { suggestion_id: string })
+      .suggestion_id;
+    const peer = peerDoc(doc, cid);
+    dismissSuggestion(peer, sid, ana, "human:ana");
+    const map = getVariantElements(getVariant(doc.ydoc, screen, "main")!);
+    doc.ydoc.transact(() => map.get(a.bare)!.set("y", 300), "human:bob");
+    sync(doc.ydoc, peer);
+    for (const d of [doc.ydoc, peer]) expect(readSuggestions(d)[0]!.status).toBe("dismissed");
+    expect(kinds(doc).at(-1)).toBe("suggestion_dismissed");
+  });
+});
+
 describe("wait_for_comments", () => {
   it("the first call returns the backlog at once, the next ones continue from its cursor", async () => {
     const { ctx, doc, screen } = await open();
@@ -549,5 +654,28 @@ describe("over MCP: instructions, prompt, resource, notifications (D18)", () => 
       content: Array<{ text: string }>;
     };
     expect(JSON.parse(wait.content[0]!.text)).toMatchObject({ events: [] });
+  });
+
+  it("stops notifying for a doc after open_canvas switched to another", async () => {
+    const ctx = createContext({ port: 0 });
+    cleanup.push(() => ctx.host.close());
+    const server = createMcpServer(ctx);
+    const client = new Client({ name: "test", version: "0" });
+    const logs: string[] = [];
+    client.setNotificationHandler(LoggingMessageNotificationSchema, (n) => void logs.push(String(n.params.data)));
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    cleanup.push(() => client.close());
+
+    await client.callTool({ name: "open_canvas", arguments: { doc: "one" } });
+    const one = ctx.host.get("one")!;
+    await client.callTool({ name: "open_canvas", arguments: { doc: "two" } });
+    const two = ctx.host.get("two")!;
+    const firstScreen = (d: HostedDoc) => [...d.ydoc.getMap("screens").keys()][0]!;
+    comment(one, firstScreen(one));
+    comment(two, firstScreen(two));
+    await until(() => logs.length > 0);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(logs).toHaveLength(1);
   });
 });

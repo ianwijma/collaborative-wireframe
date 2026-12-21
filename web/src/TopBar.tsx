@@ -1,4 +1,5 @@
-import { llmStatus, useNow, type Peer } from "./presence";
+import { useState } from "react";
+import { llmNote, llmStatus, useNow, type Peer } from "./presence";
 import type { SyncStatus } from "./sync";
 
 const CHIP_LABEL: Record<SyncStatus, string> = {
@@ -33,6 +34,9 @@ export function TopBar({
 }) {
   const now = useNow(1000);
   const llm = llmStatus(peers, now);
+  const note = llmNote(peers, now);
+  // hover shows the title on desktop; a tap opens the bubble on a phone
+  const [noteOpen, setNoteOpen] = useState(false);
   const humans = humanAvatars(peers);
   const max = phone ? 2 : 4;
   const shown = humans.slice(0, max);
@@ -52,8 +56,24 @@ export function TopBar({
         </span>
       )}
       {llm && !(hint && phone) && (
-        <span className={`chip claude ${llm}`} role="status">
+        <span
+          className={`chip claude ${llm}${note ? " has-note" : ""}`}
+          role="status"
+          {...(note
+            ? {
+                title: note,
+                tabIndex: 0,
+                onClick: () => setNoteOpen((o) => !o),
+                onBlur: () => setNoteOpen(false),
+              }
+            : {})}
+        >
           {llm === "working" ? "Claude working" : "Claude idle"}
+          {note && noteOpen && (
+            <span className="note-bubble" role="tooltip">
+              {note}
+            </span>
+          )}
         </span>
       )}
       <span className={`chip ${status}`} role="status" title={CHIP_LABEL[status]}>

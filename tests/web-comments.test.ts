@@ -44,8 +44,21 @@ describe("pin layout", () => {
       1,
     );
     expect(l.get("a")).toEqual({ x: 82, y: 64 });
-    expect(l.get("b")).toEqual({ x: 82, y: 96 });
+    expect(l.get("b")).toEqual({ x: 82, y: 108 });
     expect(l.get("c")!.y).toBe(64);
+  });
+  it("keeps every pair of pins at least 44 px apart (their hit areas do not overlap)", () => {
+    const l = pinLayout(
+      [0, 1, 2, 3].map((i) => ({ id: `p${i}`, region: { x: 100 + i * 10, y: 50 + i * 5, w: 20, h: 20 } })),
+      1,
+    );
+    const pts = [...l.values()];
+    for (let i = 0; i < pts.length; i++) {
+      for (let j = i + 1; j < pts.length; j++) {
+        const far = Math.abs(pts[i]!.x - pts[j]!.x) >= 44 || Math.abs(pts[i]!.y - pts[j]!.y) >= 44;
+        expect(far).toBe(true);
+      }
+    }
   });
   it("scales with the zoom", () => {
     expect(pinLayout([{ id: "a", region: { x: 100, y: 50, w: 20, h: 20 } }], 2).get("a")).toEqual({ x: 182, y: 114 });

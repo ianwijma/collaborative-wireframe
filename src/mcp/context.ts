@@ -103,8 +103,10 @@ export function touchLlm(
   t: Pick<Target, "doc"> & Partial<Pick<Target, "screenId" | "variantId">>,
   selection?: string[],
   working?: boolean,
+  note?: string | null,
 ): void {
   t.doc.touchLlm({
+    ...(note !== undefined ? { note } : {}),
     ...(t.screenId !== undefined ? { screen: t.screenId } : {}),
     ...(t.variantId !== undefined ? { variant: t.variantId } : {}),
     ...(selection !== undefined ? { selection } : {}),

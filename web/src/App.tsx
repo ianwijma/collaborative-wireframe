@@ -62,7 +62,8 @@ export function App() {
   const [session] = useState(() => readSession());
   const [profile, setProfile] = useState<Profile | undefined>(() => readProfile());
   const { ydoc, awareness, status } = useSync(session);
-  const view = M.useView(ydoc);
+  const [want, setWant] = useState<M.ViewWant | null>(null);
+  const view = M.useView(ydoc, want);
   const rendered = useRendered(view);
   const peers = usePeers(awareness);
   const presence = usePresence(awareness, profile);
@@ -164,7 +165,17 @@ export function App() {
 
   const act: SuggestionActions = {
     ghostId,
-    onToggleGhost: (id) => setGhostId((g) => (g === id ? null : id)),
+    onToggleGhost: (id) => {
+      // a suggestion on another screen: show that screen first, or the ghost has nothing to draw on
+      const s = data.suggestions.find((x) => x.id === id);
+      if (s && view && (s.screen !== view.screenId || s.variant !== view.variantId)) {
+        setWant({ screen: s.screen, variant: s.variant });
+        setSelectedId(null);
+        setGhostId(id);
+        return;
+      }
+      setGhostId((g) => (g === id ? null : id));
+    },
     onApply: (id) => {
       if (ydoc && me) applySuggestion(ydoc, id, me, origin);
       setGhostId(null);

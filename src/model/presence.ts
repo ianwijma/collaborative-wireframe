@@ -44,6 +44,8 @@ export interface LlmAwareness {
   activeAt: number;
   /** set by the `set_status` tool (D72): true while the LLM works on a task */
   working: boolean;
+  /** short remark of `set_status({working: true, note})`; shown as the Claude chip's tooltip, absent when idle */
+  note?: string;
   /** D18: true while a `wait_for_comments` call is pending (and 10 s after the last one ended) */
   listening: boolean;
 }

@@ -302,6 +302,8 @@ export function applySuggestion(doc: Y.Doc, id: string, by: AuthorRef, origin: s
     }
     m.set("status", ok ? "applied" : "stale");
     if (ok) {
+      // a flag of its own: a concurrent `stale` or dismiss can overwrite `status`, never this (see resolvedSuggestionStatus)
+      m.set("applied", true);
       m.set("decidedBy", clone(by));
       m.set("decidedAt", Date.now());
     }
@@ -316,7 +318,45 @@ export function dismissSuggestion(doc: Y.Doc, id: string, by: AuthorRef, origin:
   doc.transact(() => {
     if (m.get("status") !== "pending") return;
     m.set("status", "dismissed");
+    m.set("dismissed", true);
     m.set("decidedBy", clone(by));
     m.set("decidedAt", Date.now());
+  }, origin);
+}
+
+/**
+ * The status a suggestion really has after concurrent writes to `status` (Yjs keeps one of them). An apply
+ * (its ops are in the doc) beats a dismiss or the server's `stale`; a dismiss beats `stale`.
+ */
+export function resolvedSuggestionStatus(m: Y.Map<unknown>): SuggestionStatus {
+  const status = m.get("status") as SuggestionStatus;
+  if (m.get("applied") === true) return "applied";
+  if (m.get("dismissed") === true && status === "stale") return "dismissed";
+  return status;
+}
+
+/** Writes the resolved status of every suggestion whose `status` lost a race. Returns the ids it changed. */
+export function reconcileSuggestions(doc: Y.Doc, origin: string): string[] {
+  const wrong: Array<[Y.Map<unknown>, SuggestionStatus]> = [];
+  for (const m of suggestionsMap(doc).values()) {
+    const want = resolvedSuggestionStatus(m);
+    if (want !== m.get("status")) wrong.push([m, want]);
+  }
+  if (wrong.length === 0) return [];
+  doc.transact(() => {
+    for (const [m, want] of wrong) m.set("status", want);
+  }, origin);
+  return wrong.map(([m]) => m.get("id") as string);
+}
+
+/** Resolved comments that got a human reply they have not seen: the server reopens them (a race with a resolve). */
+export function reopenCommentIds(doc: Y.Doc, ids: Iterable<string>, origin: string): void {
+  const todo = [...ids].map((id) => commentsMap(doc).get(id)).filter((m): m is YComment => !!m && m.get("status") === "resolved");
+  if (todo.length === 0) return;
+  doc.transact(() => {
+    for (const m of todo) {
+      m.set("status", "open");
+      m.set("updatedAt", Date.now());
+    }
   }, origin);
 }

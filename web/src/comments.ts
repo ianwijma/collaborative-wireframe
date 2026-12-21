@@ -42,7 +42,8 @@ export function regionFromTap(p: Point, hit: Rect | null, size: { w: number; h: 
 }
 
 export const PIN_SIZE = 28;
-export const PIN_STEP = 32;
+/** a pin has a 44 px hit area: pins sit at least this far apart */
+export const PIN_STEP = 44;
 
 /**
  * Pin centres in board px (canvas px x zoom): outside the top-left corner of each region (wireframe 02).
@@ -54,7 +55,7 @@ export function pinLayout(comments: readonly { id: string; region: RegionRect }[
   for (const c of comments) {
     const x = c.region.x * zoom - PIN_SIZE / 2 - 4;
     let y = c.region.y * zoom + PIN_SIZE / 2;
-    while (taken.some((t) => Math.abs(t.x - x) < PIN_SIZE && Math.abs(t.y - y) < PIN_SIZE)) y += PIN_STEP;
+    while (taken.some((t) => Math.abs(t.x - x) < PIN_STEP && Math.abs(t.y - y) < PIN_STEP)) y += PIN_STEP;
     taken.push({ x, y });
     out.set(c.id, { x, y });
   }

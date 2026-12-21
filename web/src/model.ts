@@ -28,18 +28,27 @@ export interface View {
   seed: number | undefined;
 }
 
-/** First screen by `order`, and its main variant (spec 4). */
-export function readView(doc: Y.Doc): View | undefined {
+/** A screen/variant to show instead of the default one. */
+export interface ViewWant {
+  screen: string;
+  variant: string;
+}
+
+/** The wanted screen/variant when it exists, else the first screen by `order` and its main variant (spec 4). */
+export function readView(doc: Y.Doc, want?: ViewWant | null): View | undefined {
   const screens = doc.getMap<Y.Map<unknown>>("screens");
-  const first = [...screens.entries()].sort(([ai, a], [bi, b]) => {
-    const ao = String(a.get("order") ?? "");
-    const bo = String(b.get("order") ?? "");
-    return ao < bo ? -1 : ao > bo ? 1 : ai < bi ? -1 : ai > bi ? 1 : 0;
-  })[0];
+  const wanted = want && getVariant(doc, want.screen, want.variant) ? screens.get(want.screen) : undefined;
+  const first = wanted
+    ? ([want!.screen, wanted] as const)
+    : [...screens.entries()].sort(([ai, a], [bi, b]) => {
+        const ao = String(a.get("order") ?? "");
+        const bo = String(b.get("order") ?? "");
+        return ao < bo ? -1 : ao > bo ? 1 : ai < bi ? -1 : ai > bi ? 1 : 0;
+      })[0];
   if (!first) return undefined;
   const [screenId, screen] = first;
-  const variantId = screen.get("main");
-  const variant = getVariant(doc, screenId);
+  const variantId = wanted ? want!.variant : screen.get("main");
+  const variant = getVariant(doc, screenId, typeof variantId === "string" ? variantId : undefined);
   if (typeof variantId !== "string" || !variant?.get("canvas") || !variant.get("elements")) return undefined;
   const canvas = getVariantCanvas(variant);
   const seed = doc.getMap("meta").get("seed");
@@ -55,15 +64,17 @@ export function readView(doc: Y.Doc): View | undefined {
 }
 
 /** The view, re-read (at most once per frame) on every change of the doc. */
-export function useView(doc: Y.Doc | undefined): View | undefined {
+export function useView(doc: Y.Doc | undefined, want?: ViewWant | null): View | undefined {
   const [view, setView] = useState<View>();
+  const wantScreen = want?.screen;
+  const wantVariant = want?.variant;
   useEffect(() => {
     if (!doc) return;
     let frame = 0;
     let alive = true;
     const run = () => {
       frame = 0;
-      if (alive) setView(readView(doc));
+      if (alive) setView(readView(doc, wantScreen !== undefined && wantVariant !== undefined ? { screen: wantScreen, variant: wantVariant } : null));
     };
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(run);
@@ -76,7 +87,7 @@ export function useView(doc: Y.Doc | undefined): View | undefined {
       doc.off("update", schedule);
       setView(undefined);
     };
-  }, [doc]);
+  }, [doc, wantScreen, wantVariant]);
   return view;
 }
 

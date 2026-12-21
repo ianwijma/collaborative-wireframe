@@ -59,21 +59,23 @@ export function createMcpServer(ctx: ToolContext): McpServer {
   );
 
   // D18: every comment event of a doc the LLM opened becomes a resource update and a log message
-  const watched = new Map<string, () => void>();
+  // only the active doc is watched: switching docs unsubscribes the old one
+  let watched: { name: string; off: () => void } | undefined;
   const watch = (): void => {
     const doc = ctx.activeDoc ? ctx.host.get(ctx.activeDoc) : undefined;
-    if (!doc || watched.has(doc.name)) return;
-    watched.set(
-      doc.name,
-      doc.onCommentEvent((e) => {
+    if (!doc || watched?.name === doc.name) return;
+    watched?.off();
+    watched = {
+      name: doc.name,
+      off: doc.onCommentEvent((e) => {
         server.server.sendResourceUpdated({ uri: COMMENTS_URI }).catch(() => undefined);
         server.sendLoggingMessage({ level: "info", logger: "cw", data: eventMessage(doc, e) }).catch(() => undefined);
       }),
-    );
+    };
   };
   server.server.onclose = () => {
-    for (const off of watched.values()) off();
-    watched.clear();
+    watched?.off();
+    watched = undefined;
   };
   server.server.setRequestHandler(SubscribeRequestSchema, () => ({}));
   server.server.setRequestHandler(UnsubscribeRequestSchema, () => ({}));

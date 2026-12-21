@@ -2,7 +2,15 @@ import type { IncomingMessage } from "node:http";
 import { networkInterfaces } from "node:os";
 import type { WebSocket } from "ws";
 import type * as Y from "yjs";
-import { isSuggestionStale, readComments, readSuggestions } from "../model/comments.js";
+import {
+  isSuggestionStale,
+  readComments,
+  readSuggestions,
+  reconcileSuggestions,
+  reopenCommentIds,
+  resolvedSuggestionStatus,
+  type Reply,
+} from "../model/comments.js";
 import { addScreen, createDoc, elementToPlain, getVariant, getVariantElements } from "../model/doc.js";
 import type { Element } from "../model/types.js";
 import { LLM_USER, type AwarenessState, type LlmAwareness } from "../model/presence.js";
@@ -53,6 +61,11 @@ export interface CommentEvent {
 export const MAX_COMMENT_EVENTS = 500;
 /** D18: `listening` stays true this long after the last pending `wait_for_comments` ended */
 export const LISTENING_GRACE_MS = 10_000;
+
+/** Identity of a reply: its id is only unique per client, so the author and time are part of it. */
+function replyKey(r: Reply): string {
+  return `${r.id}|${r.author.id}|${r.at}`;
+}
 
 /** An LLM transaction has an origin `llm:<session>`; its comment changes make no event. */
 function isLlmOrigin(origin: unknown): boolean {
@@ -108,8 +121,10 @@ export class HostedDoc {
   private readonly waiters = new Set<() => void>();
   private readonly eventListeners = new Set<(e: CommentEvent) => void>();
   /** last seen state of comments and suggestions, to tell what a transaction changed */
-  private readonly commentShadow = new Map<string, { status: string; assignee: string; replies: number }>();
+  private readonly commentShadow = new Map<string, { status: string; assignee: string; replies: Set<string> }>();
   private readonly suggestionShadow = new Map<string, string>();
+  /** resolved comments with a human reply the resolver had not seen: reopened after the transaction */
+  private readonly toReopen = new Set<string>();
   private listenCount = 0;
   private listenTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -118,12 +133,21 @@ export class HostedDoc {
     readonly ydoc: Y.Doc,
   ) {
     this.sync = new SyncDoc(ydoc);
-    for (const c of readComments(ydoc)) this.commentShadow.set(c.id, { status: c.status, assignee: c.assignee, replies: c.replies.length });
-    for (const s of readSuggestions(ydoc)) this.suggestionShadow.set(s.id, s.status);
+    for (const c of readComments(ydoc)) this.commentShadow.set(c.id, { status: c.status, assignee: c.assignee, replies: new Set(c.replies.map(replyKey)) });
+    for (const m of ydoc.getMap<Y.Map<unknown>>("suggestions").values()) this.suggestionShadow.set(m.get("id") as string, resolvedSuggestionStatus(m));
     ydoc.getMap("comments").observeDeep((_events, tr) => this.scanComments(tr.origin));
     ydoc.getMap("suggestions").observeDeep((_events, tr) => this.scanComments(tr.origin));
     // observers run first, `pending` still holds the elements this transaction touched
-    ydoc.on("afterTransaction", () => this.markStale());
+    ydoc.on("afterTransaction", () => {
+      this.markStale();
+      // an apply or dismiss that raced the `stale` above or another decision: put the real status back
+      reconcileSuggestions(ydoc, "system");
+      if (this.toReopen.size > 0) {
+        const ids = [...this.toReopen];
+        this.toReopen.clear();
+        reopenCommentIds(ydoc, ids, "system");
+      }
+    });
     // Observers run before the "update" event of the same transaction: collect here, stamp there.
     ydoc.getMap("screens").observeDeep((events, tr) => {
       this.pendingAuthor = this.authorOf(tr.origin);
@@ -208,20 +232,29 @@ export class HostedDoc {
     const byLlm = isLlmOrigin(origin);
     for (const c of readComments(this.ydoc)) {
       const prev = this.commentShadow.get(c.id);
-      this.commentShadow.set(c.id, { status: c.status, assignee: c.assignee, replies: c.replies.length });
+      const keys = new Set(c.replies.map(replyKey));
+      this.commentShadow.set(c.id, { status: c.status, assignee: c.assignee, replies: keys });
+      // replies tracked by id, not counted: a concurrent reply can sort before the ones already seen
+      const humanReply = !!prev && c.replies.some((r) => r.author.kind === "human" && !prev.replies.has(replyKey(r)));
+      // a human reply on a comment that was resolved at the same moment: reopen it (D12); "reopened" follows
+      const reopen = humanReply && c.status === "resolved";
+      if (reopen) this.toReopen.add(c.id);
       if (byLlm || c.assignee !== "llm") continue;
       let kind: CommentEventKind | undefined;
       if (!prev || prev.assignee !== "llm") kind = "new";
       else if (c.status === "open" && prev.status !== "open") kind = "reopened";
-      else if (c.replies.slice(prev.replies).some((r) => r.author.kind === "human")) kind = "reply";
+      else if (humanReply && !reopen) kind = "reply";
       if (kind) this.pushEvent(kind, { commentId: c.id });
     }
+    const raw = this.ydoc.getMap<Y.Map<unknown>>("suggestions");
     for (const s of readSuggestions(this.ydoc)) {
       const prev = this.suggestionShadow.get(s.id);
-      this.suggestionShadow.set(s.id, s.status);
-      if (byLlm || prev === undefined || prev === s.status || s.author.kind !== "llm") continue;
-      if (s.status === "applied" || s.status === "dismissed" || s.status === "stale") {
-        this.pushEvent(`suggestion_${s.status}`, { suggestionId: s.id, ...(s.commentId ? { commentId: s.commentId } : {}) });
+      // the status as it will be once reconciled: an apply beats a racing `stale` or dismiss
+      const status = raw.get(s.id) ? resolvedSuggestionStatus(raw.get(s.id)!) : s.status;
+      this.suggestionShadow.set(s.id, status);
+      if (byLlm || prev === undefined || prev === status || s.author.kind !== "llm") continue;
+      if (status === "applied" || status === "dismissed" || status === "stale") {
+        this.pushEvent(`suggestion_${status}`, { suggestionId: s.id, ...(s.commentId ? { commentId: s.commentId } : {}) });
       }
     }
   }
@@ -384,7 +417,9 @@ export class HostedDoc {
    * The LLM's awareness state (own clientID, synced to every socket). Sets `activeAt` to now; `patch`
    * changes screen, variant and selection (plain ids), the rest stays as it was.
    */
-  touchLlm(patch: { screen?: string; variant?: string; selection?: string[]; working?: boolean; listening?: boolean } = {}): void {
+  touchLlm(
+    patch: { screen?: string; variant?: string; selection?: string[]; working?: boolean; note?: string | null; listening?: boolean } = {},
+  ): void {
     const cur = this.sync.awareness.getLocalState() as Partial<LlmAwareness> | null;
     // a change of `listening` alone (the grace timer) is no tool call: `activeAt` stays
     const onlyListening = patch.listening !== undefined && Object.keys(patch).length === 1 && cur?.activeAt !== undefined;
@@ -399,6 +434,9 @@ export class HostedDoc {
       working: patch.working ?? cur?.working ?? false,
       listening: patch.listening ?? cur?.listening ?? false,
     };
+    // the note belongs to a working status: `null` or going idle clears it, other calls keep it
+    const note = patch.note === null || next.working === false ? undefined : (patch.note ?? cur?.note);
+    if (note) next.note = note;
     this.sync.awareness.setLocalState(next);
   }
 

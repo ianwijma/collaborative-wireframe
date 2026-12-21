@@ -148,6 +148,28 @@ button:disabled {
   color: var(--ok);
 }
 
+.chip.claude.has-note {
+  position: relative;
+  cursor: help;
+}
+
+.note-bubble {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+  font-size: 0.8125rem;
+  white-space: normal;
+}
+
 .avatars {
   flex: none;
   display: flex;
@@ -1208,7 +1230,7 @@ p.muted,
 
 .pager button {
   width: 44px;
-  height: 36px;
+  height: 44px;
   border: 0;
   background: none;
   font-size: 1.25rem;
