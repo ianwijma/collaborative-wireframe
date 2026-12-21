@@ -1,0 +1,22 @@
+# Phone m4: one menu (hamburger) holds the secondary stuff. Screens live in the switcher
+phone
+status
+ico 8 52 48 88 menu
+sel 56 52 236 88 Chats - 1 of 3
+chip 244 56 374 84 Claude working .f .orange
+
+b 8 100 382 764 .d
+b 36 112 354 752 .r8
+h 52 122 Messages
+search 48 162 342 200 Search
+list 48 212 342 368 Ana | Team | Bob
+b 52 384 230 420 .r8
+t 62 394 Is the build ready? .13
+b 150 430 336 466 .r8 .f
+t 160 440 Yes .13
+in 48 690 270 734 Message
+btn 278 690 342 734 Send
+
+tabs Elements | Comment | Threads
+dim 40
+menu 8 92 240 236 Timeline | Variants | Undo my last change

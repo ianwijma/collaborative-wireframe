@@ -1,0 +1,40 @@
+# Desktop 6 (new): read-only .wf drawer on the right (opened from the menu).
+1280x800
+ico 8 6 44 42 menu
+sel 52 6 232 42 Chats - 1 of 3
+chip 244 10 394 38 Claude idle .f .green
+btn 404 8 474 40 Undo .s
+btn 482 8 602 40 Undo Claude .s
+btn 610 8 680 40 Redo .s
+l 0 48 1280 48
+
+l 72 48 72 800
+ico 20 62 52 94 plus
+n 10 98 Elements .11
+ico 20 134 52 166 edit
+n 13 170 Comment .11
+ico 20 206 52 238 mail
+n 13 242 Threads .11
+
+b 80 56 932 792 .d
+b 306 68 706 784 .r8
+h 326 80 Messages
+search 326 120 686 160 Search
+list 326 172 686 330 Ana | Team | Bob
+in 326 700 606 744 Message
+btn 614 700 686 744 Send
+
+l 940 48 940 800
+t 956 60 \.wf .b
+badge 990 62 1070 78 Read only .gray
+ico 1230 54 1264 86 close
+b 956 100 1264 268 .r8
+t 970 112 screen Messages .12
+t 970 134 h Messages .12
+t 970 156 search Search .12
+t 970 178 list Ana, Team, Bob .12
+t 970 200 in Message .12
+t 970 222 btn Send .12
+n 956 284 Read only. Change it on the canvas
+n 956 302 or ask Claude.
+btn 956 330 1060 374 Copy .s

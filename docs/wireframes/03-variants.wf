@@ -1,0 +1,49 @@
+# Desktop 3: variants side by side. Same top bar and rail. Pick one, or keep all as screens.
+1280x800
+ico 8 6 44 42 menu
+sel 52 6 232 42 Chats - 1 of 3
+chip 244 10 394 38 Claude: 3 variants .f .orange
+btn 404 8 474 40 Undo .s
+btn 482 8 602 40 Undo Claude .s
+btn 610 8 680 40 Redo .s
+l 0 48 1280 48
+
+l 72 48 72 800
+ico 20 62 52 94 plus
+n 10 98 Elements .11
+ico 20 134 52 166 edit
+n 13 170 Comment .11
+ico 20 206 52 238 mail
+n 13 242 Threads .11
+
+t 112 64 Variants of Messages .b
+
+t 112 100 A - Simple .b
+b 112 124 472 600 .r8
+h 132 136 Messages
+list 132 180 452 360 Ana | Team | Bob | Sara
+in 132 530 452 574 Message
+btn 112 616 472 664 Pick A
+
+t 496 100 B - Filters .b
+badge 640 102 754 118 Claude prefers .orange
+b 496 124 856 600 .r8
+h 516 136 Messages
+seg 516 180 836 212 *All | Unread | Groups
+list 516 224 836 404 Ana | Team | Bob
+btn 716 530 836 574 + New
+btn 496 616 856 664 Pick B
+
+t 880 100 C - Split .b
+b 880 124 1240 600 .r8
+h 900 136 Chats
+list 900 180 1000 380 Ana | Team | Bob
+b 1010 180 1220 580 .d
+t 1022 192 Chat with Ana .13
+in 1018 524 1212 568 Message
+btn 880 616 1240 664 Pick C
+
+n 112 686 Picking replaces Messages. The others stay in the timeline.
+btn 112 716 262 760 Compare .s
+btn 272 716 472 760 Keep all as screens .s
+btn 482 716 622 760 Discard all .s

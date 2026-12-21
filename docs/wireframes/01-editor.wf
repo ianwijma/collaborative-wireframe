@@ -1,0 +1,65 @@
+# Desktop 1: editor. Same app as the phone: one slim top bar (menu, screen switcher, Claude chip + undo/redo), icon rail, canvas.
+# Elements icon is highlighted while its flyout is open. Selected element gets a small floating property bar. Zoom in a corner.
+1280x800
+ico 8 6 44 42 menu
+sel 52 6 232 42 Chats - 1 of 3
+chip 244 10 394 38 Claude working .f .orange
+btn 404 8 474 40 Undo .s
+btn 482 8 602 40 Undo Claude .s
+btn 610 8 680 40 Redo .s
+l 0 48 1280 48
+
+# icon rail (active = Elements)
+l 72 48 72 800
+b 6 56 66 120 .r8
+ico 20 62 52 94 plus
+n 10 98 Elements .11
+ico 20 134 52 166 edit
+n 13 170 Comment .11
+ico 20 206 52 238 mail
+n 13 242 Threads .11
+
+# elements flyout (add)
+search 82 60 244 92 Search
+list 82 100 244 400 Button | Input | Text | Image | Checkbox | Toggle | List | Card | Table | Nav
+n 82 410 Click to add it. .12
+n 82 430 Select on canvas to edit. .12
+l 252 48 252 800
+
+# canvas
+b 260 56 1272 792 .d
+b 566 68 966 784 .r8
+h 586 80 Messages
+search 586 120 946 160 Search
+list 586 172 946 330 Ana | Team | Bob
+b 586 350 786 386 .r8
+t 596 360 Is the build ready? .13
+b 746 396 946 432 .r8 .f
+t 756 406 Yes .13
+in 586 700 866 744 Message
+btn 874 700 946 744 Send
+b 580 694 952 750 .d .blue
+
+# floating property bar for the selected Input
+b 572 630 960 684 .r8 .o
+in 580 638 680 676 Label
+chk 688 644 790 670 Required
+seg 796 638 928 676 *Fill | Outline
+ico 930 642 958 672 trash
+
+# zoom control, top-right corner of the canvas
+seg 1104 64 1264 92 - | 100% | +
+
+# open comment areas, pins in the gutter
+b 578 76 954 114 .d .gray
+o 530 80 558 108 2 .f .gray
+b 578 166 954 336 .d .orange
+o 530 170 558 198 1 .f .orange
+
+# Claude suggestion (never edits over you)
+b 1030 620 1262 770 .r8 .orange
+badge 1042 632 1132 648 Suggestion .orange
+t 1042 658 Align Send with the input .12
+btn 1042 696 1140 744 Apply
+btn 1150 696 1250 744 Dismiss .s
+a 1030 722 950 722

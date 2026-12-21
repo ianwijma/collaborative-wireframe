@@ -1,0 +1,63 @@
+# Desktop 4: timeline panel on the right. Filter, preview a step, restore. Undo/redo Claude also in the top bar.
+1280x800
+ico 8 6 44 42 menu
+sel 52 6 232 42 Chats - 1 of 3
+chip 244 10 394 38 Claude idle .f .green
+btn 404 8 474 40 Undo .s
+btn 482 8 602 40 Undo Claude .s
+btn 610 8 680 40 Redo .s
+l 0 48 1280 48
+
+l 72 48 72 800
+ico 20 62 52 94 plus
+n 10 98 Elements .11
+ico 20 134 52 166 edit
+n 13 170 Comment .11
+ico 20 206 52 238 mail
+n 13 242 Threads .11
+
+# preview of the selected step
+t 96 62 Preview: Added composer .b
+badge 330 64 430 82 Preview only .gray
+btn 748 56 924 92 Restore this point
+b 80 100 932 792 .d
+b 306 112 706 784 .r8
+h 326 124 Messages
+search 326 164 686 204 Search
+list 326 216 686 374 Ana | Team | Bob
+in 326 700 606 744 Message
+btn 614 700 686 744 Send
+
+# timeline panel
+l 940 48 940 800
+t 956 60 Timeline .b
+ico 1230 54 1264 86 close
+seg 956 96 1264 128 *All | Ian | Claude
+l 970 196 970 204
+l 970 260 970 268
+l 970 324 970 332
+l 970 388 970 396
+b 956 140 1264 196 .r8
+o 964 162 976 174 .f .orange
+t 984 148 Changed chat list .b .13
+n 984 170 Claude - just now
+b 956 204 1264 260 .r8 .orange
+o 964 226 976 238 .f .orange
+t 984 212 Added composer .b .13
+n 984 234 Claude - 2 min ago
+b 956 268 1264 324 .r8
+o 964 290 976 302 .f
+t 984 276 Moved composer .b .13
+n 984 298 Ian - 8 min ago
+b 956 332 1264 388 .r8
+o 964 354 976 366 .f
+t 984 340 Added search .b .13
+n 984 362 Ian - 30 min ago
+b 956 396 1264 452 .r8
+o 964 418 976 430 .f .blue
+t 984 404 Start .b .13
+n 984 426 Checkpoint
+n 956 636 Undo keeps your edits. .12
+btn 956 664 1164 708 Undo Claude's changes (2)
+btn 1172 664 1264 708 Redo .s
+btn 956 720 1264 764 + Checkpoint .s
