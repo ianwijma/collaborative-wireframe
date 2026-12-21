@@ -17,6 +17,7 @@ import {
   requireDoc,
   resolveTarget,
   touchLlm,
+  withCall,
   type Target,
   type ToolContext,
 } from "../context.js";
@@ -70,7 +71,12 @@ function partSizeOf(doc: Y.Doc, partId: string): { w: number; h: number } | unde
   return part ? canvasSize(getVariantCanvas(part)) : undefined;
 }
 
-export function suggest(
+/** One call = one entry (kind `system`, hidden in the UI timeline) with the `summary`; applying it later is `suggestion_apply` (the host sees the status change). */
+export function suggest(ctx: ToolContext, args: Parameters<typeof suggestBody>[1]): SuggestResult {
+  return withCall(ctx, requireDoc(ctx), "system", args.summary, () => suggestBody(ctx, args));
+}
+
+function suggestBody(
   ctx: ToolContext,
   args: {
     screen?: string | undefined;

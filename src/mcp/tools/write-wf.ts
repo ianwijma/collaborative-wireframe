@@ -16,6 +16,7 @@ import {
   requireDoc,
   resolveTarget,
   touchLlm,
+  withCall,
   type HumanEdit,
   type Target,
   type ToolContext,
@@ -126,7 +127,9 @@ export function writeWf(
   const t = resolveTarget(doc, args.screen, args.variant, args.part);
   let r: ReturnType<typeof applyWf>;
   try {
-    r = applyWf(doc.ydoc, t.screenId, t.variantId, args.text, originOf(ctx), humanGuard(t, args.base));
+    r = withCall(ctx, doc, "llm_wf_write", args.summary, () =>
+      applyWf(doc.ydoc, t.screenId, t.variantId, args.text, originOf(ctx), humanGuard(t, args.base)),
+    );
   } catch (e) {
     if (!(e instanceof HumanEditedError)) throw e;
     touchLlm(t);

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { WebsocketProvider } from "y-websocket";
 import type { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
+import { getUserId } from "./identity";
 
 export type SyncStatus = "connecting" | "synced" | "offline";
 
@@ -33,7 +34,8 @@ export function useSync(session: Session | undefined): {
     const doc = new Y.Doc();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const provider = new WebsocketProvider(`${proto}//${location.host}/sync`, session.docId, doc, {
-      params: { token: session.token },
+      // the server books this socket's edits to this user (M5 history)
+      params: { token: session.token, user: getUserId() },
     });
     let connected = false;
     const update = () => {

@@ -30,9 +30,17 @@ import {
 } from "../model/doc.js";
 import type { Canvas, Element } from "../model/types.js";
 import { LLM_USER, type AwarenessState, type LlmAwareness } from "../model/presence.js";
+import { LOCAL_OWNER, Store, type CheckpointKind, type OriginKind, type UpdateRow, type WriteOp } from "../store/db.js";
+import { Mirror, type MirrorChange } from "../store/mirror.js";
+import type { Diagnostic } from "../iw/types.js";
+import { applyWf } from "../wf/apply.js";
 import { startHttp, type RunningHttp } from "./http.js";
 import { DEFAULT_PORT } from "./port.js";
+import { Recorder, type RecordInput } from "./recorder.js";
 import { SyncDoc } from "./sync.js";
+
+export type { LiveEntry, ElementDiff, CanvasDiff, CallInfo } from "./recorder.js";
+export type { OriginKind } from "../store/db.js";
 
 export const DEFAULT_DOC = "default";
 const DOC_NAME = /^[A-Za-z0-9._-]{1,64}$/;
@@ -139,10 +147,86 @@ function isAwarenessState(s: unknown): s is AwarenessState {
   return u !== undefined && u !== null && (u.kind === "human" || u.kind === "llm");
 }
 
+/** `users.id` of an author as the index writes it: a human `human:<id>`, the LLM `llm:<client>`. */
+export function storeAuthorId(author: string): string {
+  if (author.startsWith("llm:") || author.startsWith("human:")) return author;
+  return `human:${author === "human" || author === "" ? "local" : author}`;
+}
+
+/** The author string of the in-memory index for a `users.id` (a human without the prefix). */
+export function indexAuthor(id: string): string {
+  return id.startsWith("human:") ? id.slice("human:".length) : id;
+}
+
+/** `Claude` when the client name has "claude" in it, else the name (Terms of the M5 plan). */
+export function llmDisplayName(name: string | undefined): string {
+  const n = (name ?? "").trim();
+  if (n === "") return "LLM";
+  return /claude/i.test(n) ? "Claude" : n;
+}
+
+function plainCanvasKey(container: string): [string, string] {
+  const i = container.indexOf("/");
+  return [container.slice(0, i), container.slice(i + 1)];
+}
+
+/** Origin of a stored row applied again on load (the observers read author and kind from it). */
+interface ReplayOrigin {
+  replay: UpdateRow;
+}
+
+function isReplay(origin: unknown): origin is ReplayOrigin {
+  return typeof origin === "object" && origin !== null && "replay" in origin;
+}
+
+/** What `applyStructure` found: bulk ops (copy, drop) for the write-behind and the containers involved. */
+interface StructureResult {
+  ops: WriteOp[];
+  copied: Array<{ screen: string; variant: string }>;
+  added: Array<{ screen: string; variant: string }>;
+  removed: boolean;
+}
+
+export interface HostedDocOptions {
+  store?: Store;
+  docId?: string;
+  /** `doc_updates.session_id` of LLM rows (the `cw mcp` process) */
+  sessionId?: string;
+  /** the highest timeline entry already stored */
+  lastEntry?: number;
+  /** write `.wf` mirror files under `<store.home>/mirrors` (default: when the store is a file) */
+  mirror?: boolean;
+  /** debounce of the mirror writes, ms (default 1000) */
+  mirrorDebounceMs?: number;
+  /** `fs.watch` the mirror dir (default true) */
+  mirrorWatch?: boolean;
+}
+
 /** One document: the Y.Doc served to WS clients and edited by the MCP tools, plus its seq. */
 export class HostedDoc {
-  /** in-memory counter, +1 per transaction with changes, any origin (OQ-32) */
+  /** in-memory counter, +1 per transaction with changes, any origin (OQ-32); starts at `docs.last_seq` on load */
   seq = 0;
+  /** `docs.id` in the store (set when the doc is stored) */
+  docId: string | undefined;
+  store: Store | undefined;
+  /** entry tracking + write buffer (history layer: `rec.getEntry(n)`, `rec.liveEntries()`) */
+  rec!: Recorder;
+  mirror: Mirror | undefined;
+  /** `users.id` -> display name of LLM authors, set by the MCP tools (`nameLlm`) */
+  private readonly llmNames = new Map<string, string>();
+  /** origin kinds forced by `withKind`, innermost last */
+  private readonly kindStack: OriginKind[] = [];
+  private sessionId: string | null = null;
+  /** `users.id` of the last non-system author: a `system` repair is booked to it */
+  private lastStoreAuthor = "human:local";
+  /** a suggestion changed to `applied` in the current transaction (kind `suggestion_apply`) */
+  private suggestionApplied = false;
+  /** while rows of the store are replayed on load: nothing is recorded or written */
+  private replaying = false;
+  /** `<screen>/<variant>` (parts: `@part:<id>/@part`) -> canvas as of the last update */
+  private readonly canvasPlain = new Map<string, Canvas>();
+  /** containers whose canvas the current transaction touched */
+  private canvasTouched = new Set<string>();
   readonly sync: SyncDoc;
   /** §6a rule 2: `<screen>/<variant>/<id>` -> the last transaction (any origin) that touched the element */
   readonly elementEdits = new Map<string, ElementEdit>();
@@ -198,8 +282,18 @@ export class HostedDoc {
   constructor(
     readonly name: string,
     readonly ydoc: Y.Doc,
+    opts: HostedDocOptions = {},
   ) {
     this.sync = new SyncDoc(ydoc);
+    this.store = opts.store;
+    this.docId = opts.docId;
+    this.sessionId = opts.sessionId ?? null;
+    this.rec = new Recorder({
+      ...(opts.store && opts.docId ? { store: opts.store, docId: opts.docId } : {}),
+      ensureUser: (id) => this.ensureStoreUser(id),
+      lastEntry: opts.lastEntry ?? 0,
+    });
+    this.seedPlain();
     for (const c of readComments(ydoc)) this.commentShadow.set(c.id, { status: c.status, assignee: c.assignee, replies: new Set(c.replies.map(replyKey)) });
     for (const m of ydoc.getMap<Y.Map<unknown>>("suggestions").values()) this.suggestionShadow.set(m.get("id") as string, resolvedSuggestionStatus(m));
     ydoc.getMap("comments").observeDeep((_events, tr) => this.scanComments(tr.origin));
@@ -208,6 +302,8 @@ export class HostedDoc {
     for (const id of ydoc.getMap("screens").keys()) this.touchedScreens.add(id);
     this.refreshShadows();
     ydoc.on("afterTransaction", () => {
+      // replaying stored rows: the repairs they needed are rows of their own
+      if (this.replaying) return void this.refreshShadows();
       // first the structure (screens without a variant, comments of gone variants), then what depends on it
       this.repairScreens();
       this.repairCommentsTracked();
@@ -248,6 +344,7 @@ export class HostedDoc {
           this.noteElementEvent(`${String(path[0])}/${String(path[2])}/`, path.length === 4, path[4], keys);
         } else if (path[1] === "variants" && path.length >= 3) {
           this.touchedVariants.add(`${String(path[0])}/${String(path[2])}`);
+          if (path[3] === "canvas") this.canvasTouched.add(`${String(path[0])}/${String(path[2])}`);
         } else if (path.length === 1) {
           this.touchedScreens.add(String(path[0]));
         }
@@ -265,24 +362,37 @@ export class HostedDoc {
           });
         } else if (path[1] === "elements") {
           this.noteElementEvent(partPrefix(String(path[0])), path.length === 2, path[2], keys);
+        } else if (path[1] === "canvas") {
+          this.canvasTouched.add(`${partContainerId(String(path[0]))}/${PART_VARIANT}`);
         }
       }
     });
-    ydoc.on("update", () => {
-      this.seq++;
-      this.applyStructure();
+    ydoc.on("update", (update: Uint8Array, origin: unknown) => {
+      const replayRow = isReplay(origin) ? origin.replay : undefined;
+      if (replayRow) this.seq = replayRow.seq;
+      else this.seq++;
+      const structure = this.applyStructure();
+      const ops: WriteOp[] = [...structure.ops];
+      const touched: RecordInput["touched"] = [];
       for (const [key, kind] of this.pending) {
         const edit: ElementEdit = { seq: this.seq, author: this.pendingAuthor, kind };
+        const humanSeq = isHumanAuthor(edit.author) ? edit.seq : (this.humanEdits.get(key)?.seq ?? null);
         this.elementEdits.set(key, edit);
         if (isHumanAuthor(edit.author)) this.humanEdits.set(key, edit);
         const [s, v, id] = key.split("/") as [string, string, string];
         const m = kind === "delete" ? undefined : this.elementsOf(s, v)?.get(id);
+        const before = this.plain.get(key) ?? null;
         if (m) {
-          this.plain.set(key, elementToPlain(m));
+          const after = elementToPlain(m);
+          this.plain.set(key, after);
+          touched.push({ container: `${s}/${v}`, id, before, after });
+          ops.push({ t: "edit", screen: s, variant: v, id, lastSeq: this.seq, authorId: storeAuthorId(edit.author), humanSeq });
           this.humanDeleted.delete(key);
           this.humanDeleteKeys.delete(key);
         } else {
           const last = this.plain.get(key);
+          touched.push({ container: `${s}/${v}`, id, before, after: null });
+          ops.push({ t: "del", screen: s, variant: v, id });
           this.plain.delete(key);
           if (isHumanAuthor(edit.author)) {
             // rejection needs this record (current: null); capped (R5)
@@ -306,12 +416,14 @@ export class HostedDoc {
         this.humanDeleted.delete(oldest);
       }
       this.pending = new Map();
+      this.finishUpdate(update, origin, replayRow, structure, ops, touched);
     });
     this.sync.awareness.on("change", ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }) => {
       const states = this.sync.awareness.getStates();
       for (const id of [...added, ...updated]) {
         const st = states.get(id);
         if (isAwarenessState(st) && st.user.kind === "human") {
+          this.noteHuman(st.user);
           // only a change of selection, screen, variant or dragging ranks; a moved cursor does not
           const sig = JSON.stringify([st.selection, st.screen, st.variant, st.dragging]);
           const known = this.rankSig.has(id);
@@ -361,6 +473,7 @@ export class HostedDoc {
       // the status as it will be once reconciled: an apply beats a racing `stale` or dismiss
       const status = raw.get(s.id) ? resolvedSuggestionStatus(raw.get(s.id)!) : s.status;
       this.suggestionShadow.set(s.id, status);
+      if (status === "applied" && prev !== undefined && prev !== "applied") this.suggestionApplied = true;
       if (byLlm || prev === undefined || prev === status || s.author.kind !== "llm") continue;
       if (status === "applied" || status === "dismissed" || status === "stale") {
         this.pushEvent(`suggestion_${status}`, { suggestionId: s.id, ...(s.commentId ? { commentId: s.commentId } : {}) });
@@ -369,6 +482,8 @@ export class HostedDoc {
   }
 
   private pushEvent(kind: CommentEventKind, ref: { commentId?: string; suggestionId?: string }): void {
+    // rows replayed on load are old news
+    if (this.replaying) return;
     const event: CommentEvent = { cursor: ++this.commentCursor, kind, ...ref, at: Date.now() };
     this.commentEvents.push(event);
     if (this.commentEvents.length > MAX_COMMENT_EVENTS) this.commentEvents.splice(0, this.commentEvents.length - MAX_COMMENT_EVENTS);
@@ -440,6 +555,9 @@ export class HostedDoc {
 
   /** Stops timers and wakes every waiter (the host is closing). */
   dispose(): void {
+    this.flush();
+    this.rec.dispose();
+    this.mirror?.dispose();
     clearTimeout(this.listenTimer);
     this.listenTimer = undefined;
     for (const wake of [...this.waiters]) wake();
@@ -634,12 +752,13 @@ export class HostedDoc {
    * Structure changes of the transaction that just ended (spec 12): a copied container gets the records of its source
    * (a human edit before the copy must still reject a stale LLM op on the copy); a removed container loses its records.
    */
-  private applyStructure(): void {
+  private applyStructure(): StructureResult {
     const added = this.pendingAdded;
     const removed = this.pendingRemoved;
     this.pendingAdded = [];
     this.pendingRemoved = [];
-    if (added.length === 0 && removed.length === 0) return;
+    const result: StructureResult = { ops: [], copied: [], added: [], removed: removed.length > 0 };
+    if (added.length === 0 && removed.length === 0) return result;
     const screens = this.ydoc.getMap<Y.Map<unknown>>("screens");
     // a copy names its source in `copyOf` ("<screen>/<variant>"); only that is used
     const containers = new Map<string, { screen: string; variant: string; copyOf: string | undefined }>();
@@ -666,10 +785,23 @@ export class HostedDoc {
       if (!elements) continue;
       const dst = `${c.screen}/${c.variant}/`;
       const src = c.copyOf === undefined ? undefined : `${c.copyOf}/`;
-      if (src !== undefined && src !== dst) this.copyRecords(src, dst);
+      if (src !== undefined && src !== dst) {
+        this.copyRecords(src, dst);
+        const [fs, fv] = c.copyOf!.split("/") as [string, string];
+        result.ops.push({ t: "copy", from: { screen: fs, variant: fv }, to: { screen: c.screen, variant: c.variant } });
+        result.copied.push({ screen: c.screen, variant: c.variant });
+      }
+      result.added.push({ screen: c.screen, variant: c.variant });
       elements.forEach((m, id) => this.plain.set(dst + id, elementToPlain(m)));
+      const canvas = getVariant(this.ydoc, c.screen, c.variant)?.get("canvas");
+      if (canvas instanceof Y.Map) this.canvasPlain.set(`${c.screen}/${c.variant}`, readCanvas(canvas));
     }
-    for (const prefix of removed) this.dropRecords(prefix);
+    for (const prefix of removed) {
+      this.dropRecords(prefix);
+      const [s, v] = prefix.split("/").filter((x) => x !== "") as [string, string | undefined];
+      result.ops.push(v === undefined ? { t: "drop", screen: s } : { t: "drop", screen: s, variant: v });
+    }
+    return result;
   }
 
   private copyRecords(src: string, dst: string): void {
@@ -690,6 +822,10 @@ export class HostedDoc {
     }
     for (const k of [...this.humanDeleteKeys]) if (k.startsWith(prefix)) this.humanDeleteKeys.delete(k);
     for (const k of [...this.variantAdded.keys()]) if (`${k}/`.startsWith(prefix)) this.variantAdded.delete(k);
+    for (const k of [...this.canvasPlain.keys()]) if (`${k}/`.startsWith(prefix)) this.canvasPlain.delete(k);
+    this.canvasTouched.forEach((k) => {
+      if (`${k}/`.startsWith(prefix)) this.canvasTouched.delete(k);
+    });
   }
 
   /** Of the variants of `screenId` named by `variantIds`, those a human added after `base` (the LLM never saw them). */
@@ -757,7 +893,11 @@ export class HostedDoc {
       if (origin.startsWith("human:")) return origin.slice("human:".length) || "human";
       return "human";
     }
+    if (isReplay(origin)) return indexAuthor(origin.replay.authorId);
     if (origin !== null && typeof origin === "object") {
+      // the `user` of the sync URL first, then the awareness of the socket
+      const user = this.sync.users.get(origin as WebSocket);
+      if (user) return user;
       const ids = this.sync.conns.get(origin as WebSocket);
       if (ids) {
         const states = this.sync.awareness.getStates();
@@ -778,6 +918,225 @@ export class HostedDoc {
   /** D11: the last human change to this element (also a delete); undefined if none since the host started. */
   lastHumanEdit(screenId: string, variantId: string, id: string): ElementEdit | undefined {
     return this.humanEdits.get(`${screenId}/${variantId}/${id}`);
+  }
+
+  // ---- history layer (M5): origin kinds, calls, entries, storage ----
+
+  /** Plain copies of every element and canvas, on construction (the doc may be loaded from storage). */
+  private seedPlain(): void {
+    const each = (container: string, v: Y.Map<unknown>): void => {
+      const els = v.get("elements");
+      if (els instanceof Y.Map) (els as Y.Map<Y.Map<unknown>>).forEach((m, id) => this.plain.set(`${container}/${id}`, elementToPlain(m)));
+      const canvas = v.get("canvas");
+      if (canvas instanceof Y.Map) this.canvasPlain.set(container, readCanvas(canvas));
+    };
+    for (const [sid, s] of this.ydoc.getMap<Y.Map<unknown>>("screens")) {
+      const variants = s.get("variants");
+      if (variants instanceof Y.Map) (variants as Y.Map<Y.Map<unknown>>).forEach((v, vid) => each(`${sid}/${vid}`, v));
+    }
+    for (const [pid, p] of this.ydoc.getMap<Y.Map<unknown>>("parts")) each(`${partContainerId(pid)}/${PART_VARIANT}`, p);
+  }
+
+  /** The in-memory element index as the store had it (`element_edits`), before the rows after `element_edits_seq` are replayed. */
+  restoreIndex(rows: ReadonlyArray<{ screenId: string; variantId: string; elementId: string; lastSeq: number; lastAuthorId: string; lastHumanSeq: number | null }>): void {
+    for (const r of rows) {
+      const key = `${r.screenId}/${r.variantId}/${r.elementId}`;
+      this.elementEdits.set(key, { seq: r.lastSeq, author: indexAuthor(r.lastAuthorId), kind: "update" });
+      if (r.lastHumanSeq !== null) {
+        this.humanEdits.set(key, { seq: r.lastHumanSeq, author: r.lastAuthorId.startsWith("llm:") ? "human" : indexAuthor(r.lastAuthorId), kind: "update" });
+      }
+    }
+  }
+
+  /** Applies stored rows the derived tables do not reflect yet, through the observers (spec 12 "Yjs wins"), then writes those tables. */
+  replayRows(rows: ReadonlyArray<UpdateRow>, lastSeq: number): void {
+    this.replaying = true;
+    try {
+      for (const r of rows) Y.applyUpdate(this.ydoc, r.update, { replay: r } satisfies ReplayOrigin);
+    } finally {
+      this.replaying = false;
+    }
+    this.seq = lastSeq;
+    this.rec.commitReplay(lastSeq);
+  }
+
+  /** Runs `fn` so every update it makes is stored with origin kind `kind` (restore, undo, file_import, ...). */
+  withKind<T>(kind: OriginKind, fn: () => T): T {
+    this.kindStack.push(kind);
+    try {
+      return fn();
+    } finally {
+      this.kindStack.pop();
+    }
+  }
+
+  /**
+   * An MCP call starts: the open entry closes; what `author` changes until `endCall` is one entry with `summary`.
+   * `kind` null: each row's own kind decides (edit_elements: `llm_edit`; manage_*: variant copy, delete or system).
+   * Returns the id to give `endCall`.
+   */
+  beginCall(author: string, kind: OriginKind | null, summary: string | null, sessionId?: string | null): number {
+    return this.rec.beginCall(storeAuthorId(author), kind, summary, sessionId ?? this.sessionId);
+  }
+
+  /** Ends the call: its buffered rows are written and the entry is closed. */
+  endCall(id: number): void {
+    this.rec.endCall(id);
+  }
+
+  /** `beginCall` + `fn` + `endCall` (also when `fn` throws). */
+  withCall<T>(author: string, kind: OriginKind | null, summary: string | null, fn: () => T): T {
+    const id = this.beginCall(author, kind, summary);
+    try {
+      return fn();
+    } finally {
+      this.endCall(id);
+    }
+  }
+
+  /** The LLM client name behind an author id (`llm:<slug>`): sets the display name of its user. */
+  nameLlm(author: string, clientName: string | undefined): void {
+    if (!clientName || this.llmNames.get(author) === clientName) return;
+    this.llmNames.set(author, clientName);
+    if (this.store && !this.store.isClosed) this.store.upsertUser({ id: author, kind: "llm", displayName: llmDisplayName(clientName) });
+  }
+
+  private readonly knownHumans = new Map<string, string>();
+
+  /** Human users are upserted from awareness name and colour (D22). */
+  private noteHuman(u: { id: string; name: string; color: string }): void {
+    const store = this.store;
+    if (!store || store.isClosed || !u.id || !u.name) return;
+    const sig = `${u.name}|${u.color}`;
+    if (this.knownHumans.get(u.id) === sig) return;
+    this.knownHumans.set(u.id, sig);
+    try {
+      store.upsertUser({ id: `human:${u.id}`, kind: "human", displayName: u.name, color: u.color });
+    } catch {
+      // history keeps working with the name it had
+    }
+  }
+
+  private ensureStoreUser(id: string): void {
+    const store = this.store;
+    if (!store) return;
+    if (id.startsWith("llm:")) {
+      store.ensureUser({ id, kind: "llm", displayName: llmDisplayName(this.llmNames.get(id) ?? (id === "llm:mcp" ? undefined : id.slice(4))) });
+      return;
+    }
+    const bare = indexAuthor(id);
+    const st = this.online().find((o) => o.state.user.kind === "human" && o.state.user.id === bare);
+    store.ensureUser({ id, kind: "human", displayName: st?.state.user.name ?? (id === "human:local" ? "Local owner" : "Someone"), color: st?.state.user.color ?? null });
+  }
+
+  private kindFor(origin: unknown, hasEdits: boolean, authorId: string, structure: StructureResult): OriginKind {
+    const forced = this.kindStack[this.kindStack.length - 1];
+    const applied = this.suggestionApplied;
+    if (forced) return forced;
+    const call = this.rec.activeCall;
+    if (call?.kind && call.authorId === authorId) return call.kind;
+    if (structure.removed) return "structure_delete";
+    if (structure.copied.length > 0) return "variant_copy";
+    if (origin === "system" || !hasEdits) return "system";
+    if (applied) return "suggestion_apply";
+    return authorId.startsWith("llm:") ? "llm_edit" : "edit";
+  }
+
+  private finishUpdate(
+    update: Uint8Array,
+    origin: unknown,
+    replayRow: UpdateRow | undefined,
+    structure: StructureResult,
+    ops: WriteOp[],
+    touched: RecordInput["touched"],
+  ): void {
+    const canvases: RecordInput["canvases"] = [];
+    for (const c of this.canvasTouched) {
+      const [s, v] = plainCanvasKey(c);
+      const m = getVariant(this.ydoc, s, v)?.get("canvas");
+      if (!(m instanceof Y.Map)) {
+        this.canvasPlain.delete(c);
+        continue;
+      }
+      const after = readCanvas(m);
+      const before = this.canvasPlain.get(c);
+      this.canvasPlain.set(c, after);
+      if (before && JSON.stringify(before) !== JSON.stringify(after)) canvases.push({ container: c, before, after });
+    }
+    this.canvasTouched = new Set();
+    if (replayRow) {
+      this.suggestionApplied = false;
+      const entry = this.store && this.docId ? this.store.entryAt(this.docId, replayRow.seq)?.entry : undefined;
+      this.rec.replay(entry, { ops, touched });
+      return;
+    }
+    const authorId = origin === "system" ? this.lastStoreAuthor : storeAuthorId(this.authorOf(origin));
+    const hasEdits = touched.length > 0 || canvases.length > 0;
+    const kind = this.kindFor(origin, hasEdits, authorId, structure);
+    this.suggestionApplied = false;
+    if (origin !== "system") this.lastStoreAuthor = authorId;
+    const call = this.rec.activeCall;
+    const sessionId = authorId.startsWith("llm:") ? ((call && call.authorId === authorId ? call.sessionId : null) ?? this.sessionId) : null;
+    const drop = ops.find((o) => o.t === "drop");
+    const copied = structure.copied[0];
+    const hint = hasEdits
+      ? undefined
+      : copied
+        ? { screen: copied.screen, variant: structure.copied.every((c) => c.screen === copied.screen && c.variant === copied.variant) ? copied.variant : null }
+        : drop && drop.t === "drop"
+          ? { screen: drop.screen, variant: drop.variant ?? null }
+          : undefined;
+    this.rec.record({ seq: this.seq, update, authorId, kind, sessionId, at: Date.now(), touched, canvases, ops, ...(hint ? { hint } : {}) });
+    this.mirror?.schedule();
+  }
+
+  /** A full-state checkpoint at the current seq (buffered rows are written first). Undefined without a store. */
+  addCheckpoint(name: string | null, authorId: string, kind: CheckpointKind, pinned = false): string | undefined {
+    const store = this.store;
+    if (!store || !this.docId) return undefined;
+    this.rec.flush();
+    this.ensureStoreUser(authorId);
+    return store.addCheckpoint({ docId: this.docId, name, authorId, kind, pinned, atSeq: this.seq, state: Y.encodeStateAsUpdate(this.ydoc) });
+  }
+
+  /** The doc as it was after update `seq` (storage; buffered rows are written first). Throws NotUndoable when compacted away. */
+  rebuildAt(seq: number): Y.Doc {
+    if (!this.store || !this.docId) throw new Error("this doc is not stored");
+    this.rec.flush();
+    return this.store.rebuildAt(this.docId, seq);
+  }
+
+  /** Writes buffered rows and mirror files now (shutdown). */
+  flush(): void {
+    this.rec.flush();
+    this.mirror?.writeNow();
+  }
+
+  /** Mirror files edited outside the app (D54, OQ-76). */
+  mirrorChanged(): MirrorChange[] {
+    return this.mirror?.changed() ?? [];
+  }
+
+  /** Import = `applyWf` with kind `file_import` by the human; the file stays as it is (diagnostics come back when the text is invalid). */
+  importMirror(path: string, userId: string): { ok: true } | { ok: false; error?: string; diagnostics?: Diagnostic[]; formatted?: string } {
+    const change = this.mirror?.changed().find((c) => c.path === path);
+    if (!this.mirror || !change) return { ok: false, error: "that file is not marked as changed" };
+    const text = this.mirror.read(path);
+    if (text === undefined) return { ok: false, error: "the file cannot be read" };
+    const r = this.withKind("file_import", () => applyWf(this.ydoc, change.screen, change.variant, text, `human:${userId}`));
+    if (!r.ok) return { ok: false, diagnostics: r.diagnostics, formatted: r.formatted };
+    this.mirror.markImported(path);
+    return { ok: true };
+  }
+
+  /** Ignore = the file is written again from the model. */
+  ignoreMirror(path: string): boolean {
+    return this.mirror?.ignore(path) ?? false;
+  }
+
+  /** The warning every MCP result carries when this process runs without saving (another process owns the data dir). */
+  get warning(): string | undefined {
+    return this.store?.warning;
   }
 
   /** Every awareness state with a `user`: the humans' tabs and the LLM. */
@@ -851,6 +1210,16 @@ export interface DocHostOptions {
   /** D64: default `0.0.0.0` (all interfaces); tests pass `127.0.0.1` */
   bindHost?: string;
   token?: string;
+  /** SQLite store (spec 12); default: a fresh `:memory:` store, closed with the host. The caller closes a store it passes. */
+  store?: Store;
+  /** id of this `cw mcp` process: `doc_updates.session_id` of the LLM rows */
+  session?: string;
+  /** write `.wf` mirror files (default: when the store is a file) */
+  mirror?: boolean;
+  /** debounce of the mirror writes, ms (default 1000) */
+  mirrorDebounceMs?: number;
+  /** `fs.watch` the mirror dir (default true) */
+  mirrorWatch?: boolean;
 }
 
 /** Holds a Y.Doc per document and, once started, the HTTP/WS server (spec 2, M1 skeleton). */
@@ -858,8 +1227,37 @@ export class DocHost {
   private readonly docs = new Map<string, HostedDoc>();
   private http: RunningHttp | undefined;
   private starting: Promise<RunningHttp> | undefined;
+  private ownStore: Store | undefined;
 
-  constructor(private readonly opts: DocHostOptions = {}) {}
+  constructor(private readonly opts: DocHostOptions = {}) {
+    if (opts.store) opts.store.onClose(() => this.flush());
+  }
+
+  /** The store of this host (a `:memory:` one is made on first use). */
+  get store(): Store {
+    if (this.opts.store) return this.opts.store;
+    if (!this.ownStore) {
+      this.ownStore = new Store(":memory:");
+      this.ownStore.onClose(() => this.flush());
+    }
+    return this.ownStore;
+  }
+
+  /** Writes every doc's buffered rows and mirror files now (shutdown, signals). */
+  flush(): void {
+    for (const doc of this.docs.values()) {
+      try {
+        doc.flush();
+      } catch {
+        // the next doc still gets its turn
+      }
+    }
+  }
+
+  /** The warning to put in every MCP result (this process does not save), if any. */
+  get warning(): string | undefined {
+    return this.opts.store?.warning;
+  }
 
   has(name: string): boolean {
     return this.docs.has(name);
@@ -878,10 +1276,42 @@ export class DocHost {
     if (!isValidDocName(name)) throw new Error(`invalid doc name "${name}" (use letters, digits, . _ -, max 64)`);
     const existing = this.docs.get(name);
     if (existing) return existing;
-    const ydoc = createDoc(name);
-    addScreen(ydoc, { name: "Screen 1" });
-    const hosted = new HostedDoc(name, ydoc);
+    const store = this.store;
+    const base = { store, ...(this.opts.session ? { sessionId: this.opts.session } : {}) };
+    const stored = store.loadDoc(name);
+    let hosted: HostedDoc;
+    if (stored) {
+      const { meta, baseState, updates } = stored;
+      const ydoc = new Y.Doc();
+      if (baseState) Y.applyUpdate(ydoc, baseState);
+      for (const u of updates) if (u.seq <= meta.elementEditsSeq) Y.applyUpdate(ydoc, u.update);
+      hosted = new HostedDoc(name, ydoc, { ...base, docId: meta.id, lastEntry: store.lastEntry(meta.id) });
+      hosted.seq = meta.elementEditsSeq;
+      hosted.restoreIndex(store.elementEdits(meta.id));
+      const rest = updates.filter((u) => u.seq > meta.elementEditsSeq);
+      if (rest.length > 0) hosted.replayRows(rest, meta.lastSeq);
+      hosted.seq = meta.lastSeq;
+    } else {
+      const ydoc = createDoc(name);
+      addScreen(ydoc, { name: "Screen 1" });
+      const row = store.createDoc({ name, baseState: Y.encodeStateAsUpdate(ydoc) });
+      hosted = new HostedDoc(name, ydoc, { ...base, docId: row.id });
+      hosted.addCheckpoint("Start", LOCAL_OWNER, "manual");
+    }
     this.docs.set(name, hosted);
+    if (store.persistent && store.home && this.opts.mirror !== false) {
+      hosted.mirror = new Mirror({
+        store,
+        docId: hosted.docId!,
+        docName: name,
+        ydoc: hosted.ydoc,
+        root: store.home,
+        seq: () => hosted.seq,
+        ...(this.opts.mirrorDebounceMs !== undefined ? { debounceMs: this.opts.mirrorDebounceMs } : {}),
+        ...(this.opts.mirrorWatch !== undefined ? { watch: this.opts.mirrorWatch } : {}),
+      });
+      hosted.mirror.start();
+    }
     return hosted;
   }
 
@@ -895,7 +1325,7 @@ export class DocHost {
       ...(this.opts.token !== undefined ? { token: this.opts.token } : {}),
       target: {
         has: (docId) => this.docs.has(docId),
-        connect: (ws: WebSocket, _req: IncomingMessage, docId: string) => this.docs.get(docId)?.sync.connect(ws),
+        connect: (ws: WebSocket, req: IncomingMessage, docId: string) => this.docs.get(docId)?.sync.connect(ws, userOf(req)),
       },
     }).then(
       (h) => {
@@ -939,10 +1369,25 @@ export class DocHost {
     this.http = undefined;
     this.starting = undefined;
     await http?.close();
+    this.flush();
     for (const doc of this.docs.values()) {
       doc.dispose();
       doc.sync.destroy();
     }
     this.docs.clear();
+    this.ownStore?.close();
+    this.ownStore = undefined;
+  }
+}
+
+const USER_ID = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** The `user` of the sync URL (`&user=<id>`), when it is a plain id. */
+function userOf(req: IncomingMessage): string | undefined {
+  try {
+    const u = new URL(req.url ?? "/", "http://localhost").searchParams.get("user");
+    return u !== null && USER_ID.test(u) ? u : undefined;
+  } catch {
+    return undefined;
   }
 }

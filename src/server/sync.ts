@@ -75,6 +75,8 @@ export class SyncDoc {
   readonly awareness: Awareness;
   /** socket -> awareness client ids it controls */
   readonly conns = new Map<WebSocket, Set<number>>();
+  /** socket -> the user id of its sync URL (`&user=<id>`), when it had one */
+  readonly users = new Map<WebSocket, string>();
 
   constructor(readonly ydoc: Y.Doc) {
     this.awareness = new Awareness(ydoc);
@@ -117,6 +119,7 @@ export class SyncDoc {
     const ids = this.conns.get(ws);
     if (!ids) return;
     this.conns.delete(ws);
+    this.users.delete(ws);
     removeAwarenessStates(this.awareness, [...ids], null);
     try {
       ws.close();
@@ -143,9 +146,10 @@ export class SyncDoc {
   }
 
   /** Attach a socket: sync step 1 and the current awareness states go out first. */
-  connect(ws: WebSocket): void {
+  connect(ws: WebSocket, userId?: string): void {
     ws.binaryType = "nodebuffer";
     this.conns.set(ws, new Set());
+    if (userId) this.users.set(ws, userId);
     ws.on("message", (data) => this.onMessage(ws, data));
     let pong = true;
     const timer = setInterval(() => {

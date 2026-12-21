@@ -10,7 +10,7 @@ import {
   variantToScreen,
 } from "../../model/structure.js";
 import type { HostedDoc } from "../../server/host.js";
-import { checkBase, originOf, rejectIfHumanEdited, requireDoc, resolveTarget, touchLlm, type ToolContext } from "../context.js";
+import { checkBase, originOf, rejectIfHumanEdited, requireDoc, resolveTarget, touchLlm, withCall, type ToolContext } from "../context.js";
 
 export const manageVariantsDescription =
   'Create, rename, promote, delete or recommend the variants (alternative versions) of a screen, or turn one into its own screen, in one transaction. action "create": a copy of `from` (default: the main variant), named `name` (default B, C, ...); returns the new variant id; for 3 options call it 3 times. "rename": variant, name. "promote": variant becomes the main variant. "delete": variant (never the main or the last one); needs `base`. "recommend": variant gets the "Claude prefers" badge (the others lose it); without `variant` the badge is removed. "to_screen": variant becomes a new screen after this one and leaves this screen; needs `base`. "pick": `variants` lists the ones to keep; the first becomes main, the others stay, every other variant of the screen is deleted; needs `base`. delete, pick and to_screen need the `base` of your last read_canvas and are rejected when a human changed an element in a variant they would delete after it; delete and pick are also rejected when a human created a variant they would delete after it. Comments of a deleted variant move to the main variant as area comments. Returns {ok, action, screen, variant?, new_screen?, variants, base}.';
@@ -53,7 +53,12 @@ function need<T>(value: T | undefined, what: string, action: string): T {
   return value;
 }
 
-export function manageVariants(
+/** One call = one timeline entry with the `summary` (copies and deletes get their bulk kind from the host). */
+export function manageVariants(ctx: ToolContext, args: Parameters<typeof manageVariantsBody>[1]): ManageVariantsResult {
+  return withCall(ctx, requireDoc(ctx), null, args.summary, () => manageVariantsBody(ctx, args));
+}
+
+function manageVariantsBody(
   ctx: ToolContext,
   args: {
     action: "create" | "rename" | "promote" | "delete" | "recommend" | "to_screen" | "pick";

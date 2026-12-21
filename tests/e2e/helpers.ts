@@ -1,3 +1,6 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -8,12 +11,16 @@ const CLI = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 export type Json = Record<string, any>;
 export type Call = (name: string, args?: Json) => Promise<Json>;
 
-/** Spawn `cw mcp` (no browser opened) and connect a real MCP client over stdio. */
-export async function connect(): Promise<{ client: Client; call: Call }> {
+/**
+ * Spawn `cw mcp` (no browser opened) and connect a real MCP client over stdio.
+ * The process gets its own temp `CW_HOME` (never `~/.cw`); pass `home` to start a second process on the same data.
+ */
+export async function connect(opts: { home?: string } = {}): Promise<{ client: Client; call: Call; home: string }> {
+  const home = opts.home ?? mkdtempSync(join(tmpdir(), "cw-e2e-"));
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [CLI, "mcp"],
-    env: { ...getDefaultEnvironment(), CW_NO_OPEN: "1" },
+    env: { ...getDefaultEnvironment(), CW_NO_OPEN: "1", CW_HOME: home },
     stderr: "inherit",
   });
   const client = new Client({ name: "cw-e2e", version: "0.0.0" });
@@ -26,7 +33,7 @@ export async function connect(): Promise<{ client: Client; call: Call }> {
     expect(res.isError ?? false, res.content[0]?.text).toBe(false);
     return JSON.parse(res.content[0]!.text) as Json;
   };
-  return { client, call };
+  return { client, call, home };
 }
 
 /** Like `call`, but returns the raw error text instead of failing on `isError`. */

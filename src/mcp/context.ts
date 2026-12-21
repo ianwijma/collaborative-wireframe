@@ -1,5 +1,5 @@
 import * as Y from "yjs";
-import type { DocHost, HostedDoc } from "../server/host.js";
+import type { DocHost, HostedDoc, OriginKind } from "../server/host.js";
 import { PART_TYPE } from "../catalog/catalog.js";
 import { canvasSize } from "../catalog/docking.js";
 import {
@@ -20,8 +20,10 @@ import { diagnosticsWithElementIds, type DiagnosticWithElement } from "../wf/app
 
 export interface ToolContext {
   host: DocHost;
-  /** id of this `cw mcp` process; the origin of its edits is `llm:<session>` */
+  /** id of this `cw mcp` process; it goes to `doc_updates.session_id` */
   session: string;
+  /** `clientInfo.name` of the MCP client (known after `initialize`); the origin of its edits is `llm:<slug>` */
+  clientName?: string;
   /** doc of the last open_canvas */
   activeDoc?: string;
   /** last cursor `wait_for_comments` returned in this session (per doc); the default `since` of the next call */
@@ -32,14 +34,39 @@ export interface ToolContext {
   urlsLogged?: boolean;
 }
 
+/** Slug of an MCP client name: lowercase letters and digits, `-` between; `mcp` when empty (M5 Terms). */
+export function clientSlug(name: string | undefined): string {
+  const s = (name ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return s === "" ? "mcp" : s;
+}
+
+/** Author id and Yjs origin of the LLM: `llm:<client slug>`. The MCP session goes to `doc_updates.session_id`. */
 export function originOf(ctx: ToolContext): string {
-  return `llm:${ctx.session}`;
+  return `llm:${clientSlug(ctx.clientName)}`;
 }
 
 export function requireDoc(ctx: ToolContext): HostedDoc {
   const doc = ctx.activeDoc ? ctx.host.get(ctx.activeDoc) : undefined;
   if (!doc) throw new Error("no canvas is open: call open_canvas first");
+  doc.nameLlm(originOf(ctx), ctx.clientName);
   return doc;
+}
+
+/**
+ * One MCP mutating call = one timeline entry with `summary` (plan M5 Terms). `kind` null: each update's own kind
+ * decides (manage_* tools, comments). The history coder hangs the auto `pre_llm_edit` checkpoint here.
+ */
+export function withCall<T>(ctx: ToolContext, doc: HostedDoc, kind: OriginKind | null, summary: string | null, fn: () => T): T {
+  const id = doc.beginCall(originOf(ctx), kind, summary, ctx.session);
+  try {
+    return fn();
+  } finally {
+    doc.endCall(id);
+  }
 }
 
 export interface Target {

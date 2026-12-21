@@ -4,7 +4,7 @@ import { addScreen } from "../../model/doc.js";
 import { deleteScreen, duplicateScreen, listScreens, renameScreen, reorderScreen } from "../../model/structure.js";
 import type { Canvas } from "../../model/types.js";
 import { rejectIfHumanVariants } from "./manage-variants.js";
-import { checkBase, originOf, rejectIfHumanEdited, requireDoc, resolveScreenId, touchLlm, type ToolContext } from "../context.js";
+import { checkBase, originOf, rejectIfHumanEdited, requireDoc, resolveScreenId, touchLlm, withCall, type ToolContext } from "../context.js";
 
 export const manageScreensDescription =
   'Add, rename, reorder, duplicate or delete screens, in one transaction. action "add": new empty screen (name?, preset? = a canvas preset such as phone, tablet, desktop, or "WxH"; default a clean phone). "rename": screen, name. "reorder": move screen before `before` (a screen; omit = last). "duplicate": a copy right after the screen with all its variants. "delete": removes the screen with its variants (never the last screen); needs the `base` of your last read_canvas and is rejected when a human changed an element on that screen after it. Screens are ids or names. Returns {ok, action, screen (the new or changed screen id), screens, base}.';
@@ -43,7 +43,12 @@ function need<T>(value: T | undefined, what: string, action: string): T {
   return value;
 }
 
-export function manageScreens(
+/** One call = one timeline entry with the `summary` (copies and deletes get their bulk kind from the host). */
+export function manageScreens(ctx: ToolContext, args: Parameters<typeof manageScreensBody>[1]): ManageScreensResult {
+  return withCall(ctx, requireDoc(ctx), null, args.summary, () => manageScreensBody(ctx, args));
+}
+
+function manageScreensBody(
   ctx: ToolContext,
   args: {
     action: "add" | "rename" | "reorder" | "duplicate" | "delete";
