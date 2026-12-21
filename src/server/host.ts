@@ -34,6 +34,8 @@ import { LOCAL_OWNER, Store, type CheckpointKind, type OriginKind, type UpdateRo
 import { Mirror, type MirrorChange } from "../store/mirror.js";
 import type { Diagnostic } from "../iw/types.js";
 import { applyWf } from "../wf/apply.js";
+import { startAutoCheckpoints } from "../history/engine.js";
+import { createApi } from "./api.js";
 import { startHttp, type RunningHttp } from "./http.js";
 import { DEFAULT_PORT } from "./port.js";
 import { Recorder, type RecordInput } from "./recorder.js";
@@ -554,7 +556,13 @@ export class HostedDoc {
   }
 
   /** Stops timers and wakes every waiter (the host is closing). */
+  /** Runs `fn` when the doc is disposed (timers of the history layer). */
+  onDispose(fn: () => void): void {
+    this.disposers.push(fn);
+  }
+
   dispose(): void {
+    for (const fn of this.disposers.splice(0)) fn();
     this.flush();
     this.rec.dispose();
     this.mirror?.dispose();
@@ -1001,6 +1009,7 @@ export class HostedDoc {
     if (this.store && !this.store.isClosed) this.store.upsertUser({ id: author, kind: "llm", displayName: llmDisplayName(clientName) });
   }
 
+  private readonly disposers: Array<() => void> = [];
   private readonly knownHumans = new Map<string, string>();
 
   /** Human users are upserted from awareness name and colour (D22). */
@@ -1299,6 +1308,8 @@ export class DocHost {
       hosted.addCheckpoint("Start", LOCAL_OWNER, "manual");
     }
     this.docs.set(name, hosted);
+    // D24: an auto checkpoint every 10 minutes of activity
+    hosted.onDispose(startAutoCheckpoints(hosted));
     if (store.persistent && store.home && this.opts.mirror !== false) {
       hosted.mirror = new Mirror({
         store,
@@ -1323,6 +1334,7 @@ export class DocHost {
       ...(this.opts.webRoot !== undefined ? { webRoot: this.opts.webRoot } : {}),
       ...(this.opts.bindHost !== undefined ? { bindHost: this.opts.bindHost } : {}),
       ...(this.opts.token !== undefined ? { token: this.opts.token } : {}),
+      api: createApi(this),
       target: {
         has: (docId) => this.docs.has(docId),
         connect: (ws: WebSocket, req: IncomingMessage, docId: string) => this.docs.get(docId)?.sync.connect(ws, userOf(req)),

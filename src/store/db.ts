@@ -775,6 +775,19 @@ export class Store {
     ).map((r) => ({ screenId: r.screen_id as string, variantId: r.variant_id as string, elementId: r.element_id as string }));
   }
 
+  /** Entry number -> how many elements it touched, for the entries `>= from` that have `timeline_elements` rows. */
+  entryElementCounts(docId: string, from = 0): Map<number, number> {
+    const out = new Map<number, number>();
+    for (const r of this.all(
+      "SELECT entry, COUNT(*) AS n FROM timeline_elements WHERE doc_id = ? AND entry >= ? GROUP BY entry",
+      docId,
+      from,
+    )) {
+      out.set(num(r.entry), num(r.n));
+    }
+    return out;
+  }
+
   /** Entries (newest first) that touched the element. */
   elementHistory(docId: string, screen: string, variant: string, id: string): number[] {
     return this.all(

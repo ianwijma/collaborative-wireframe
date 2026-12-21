@@ -12,8 +12,13 @@ export interface SyncTarget {
   connect(ws: WebSocket, req: IncomingMessage, docId: string): void;
 }
 
+/** Answers a request under `/api/` (the token was checked already); `path` is the cleaned request path. */
+export type ApiHandler = (req: IncomingMessage, res: ServerResponse, url: URL, path: string) => Promise<void>;
+
 export interface HttpOptions {
   target: SyncTarget;
+  /** JSON API under `/api/` (history, undo, export; plan M5 section 2) */
+  api?: ApiHandler;
   /** directory with the built web app (index.html at its root) */
   webRoot?: string;
   /** D64: all interfaces (`0.0.0.0`) by default; the token is still required */
@@ -135,9 +140,14 @@ export async function startHttp(opts: HttpOptions): Promise<RunningHttp> {
     void (async () => {
       try {
         const url = new URL(req.url ?? "/", "http://localhost");
-        if (req.method !== "GET" && req.method !== "HEAD") return plain(res, 405, "method not allowed");
         const path = cleanPath(url.pathname);
         if (path === undefined) return plain(res, 403, "forbidden");
+        if (opts.api && path.startsWith("/api/")) {
+          // same token rule as the static files; the API decides which methods it takes
+          if (!tokenOk(url.searchParams.get("token"), token)) return plain(res, 403, "forbidden");
+          return await opts.api(req, res, url, path);
+        }
+        if (req.method !== "GET" && req.method !== "HEAD") return plain(res, 405, "method not allowed");
         if (!isPublicAsset(path) && !tokenOk(url.searchParams.get("token"), token)) {
           return plain(res, 403, "forbidden");
         }

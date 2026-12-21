@@ -15,6 +15,20 @@ import { listSuggestions, listSuggestionsDescription, listSuggestionsShape, sugg
 import { waitForComments, waitForCommentsDescription, waitForCommentsShape } from "./tools/wait-for-comments.js";
 import { editElements, editElementsDescription, editElementsShape } from "./tools/edit-elements.js";
 import { getContext, getContextDescription, getContextShape } from "./tools/get-context.js";
+import {
+  checkpointDescription,
+  checkpointShape,
+  checkpointTool,
+  restoreDescription,
+  restoreShape,
+  restoreTool,
+  timeline,
+  timelineDescription,
+  timelineShape,
+  undoDescription,
+  undoShape,
+  undoTool,
+} from "./tools/history.js";
 import { listElementTypesDescription, listElementTypesShape, listTypes } from "./tools/list-types.js";
 import { openCanvas, openCanvasDescription, openCanvasShape } from "./tools/open-canvas.js";
 import { manageParts, managePartsDescription, managePartsShape } from "./tools/manage-parts.js";
@@ -200,6 +214,26 @@ export function createMcpServer(ctx: ToolContext): McpServer {
     "list_suggestions",
     { description: listSuggestionsDescription, inputSchema: listSuggestionsShape },
     (args) => wrap(() => listSuggestions(ctx, args)),
+  );
+  server.registerTool(
+    "timeline",
+    { description: timelineDescription, inputSchema: timelineShape },
+    (args) => wrap(() => timeline(ctx, args)),
+  );
+  server.registerTool(
+    "checkpoint",
+    { description: checkpointDescription, inputSchema: checkpointShape },
+    (args) => wrap(() => checkpointTool(ctx, args)),
+  );
+  server.registerTool(
+    "restore",
+    { description: restoreDescription, inputSchema: restoreShape },
+    (args) => wrap(() => restoreTool(ctx, args)),
+  );
+  server.registerTool(
+    "undo",
+    { description: undoDescription, inputSchema: undoShape },
+    (args) => wrap(() => undoTool(ctx, args)),
   );
   server.registerTool(
     "export",

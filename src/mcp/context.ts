@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import type { DocHost, HostedDoc, OriginKind } from "../server/host.js";
 import { PART_TYPE } from "../catalog/catalog.js";
+import { ensurePreLlmCheckpoint } from "../history/engine.js";
 import { canvasSize } from "../catalog/docking.js";
 import {
   PART_VARIANT,
@@ -58,9 +59,11 @@ export function requireDoc(ctx: ToolContext): HostedDoc {
 
 /**
  * One MCP mutating call = one timeline entry with `summary` (plan M5 Terms). `kind` null: each update's own kind
- * decides (manage_* tools, comments). The history coder hangs the auto `pre_llm_edit` checkpoint here.
+ * decides (manage_* tools, comments). Before an LLM edit the auto `pre_llm_edit` checkpoint is made here.
  */
 export function withCall<T>(ctx: ToolContext, doc: HostedDoc, kind: OriginKind | null, summary: string | null, fn: () => T): T {
+  // D24 / OQ-83: an automatic checkpoint before an LLM edit, when anything changed since the newest one (not for suggestions and comments)
+  if (kind !== "system") ensurePreLlmCheckpoint(doc, originOf(ctx));
   const id = doc.beginCall(originOf(ctx), kind, summary, ctx.session);
   try {
     return fn();

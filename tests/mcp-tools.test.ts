@@ -791,6 +791,7 @@ describe("over MCP (in-memory transport)", () => {
 
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(tools).toEqual([
+      "checkpoint",
       "edit_elements",
       "export",
       "get_context",
@@ -803,9 +804,12 @@ describe("over MCP (in-memory transport)", () => {
       "open_canvas",
       "read_canvas",
       "reply_comment",
+      "restore",
       "set_comment_status",
       "set_status",
       "suggest",
+      "timeline",
+      "undo",
       "wait_for_comments",
       "write_wf",
     ]);
