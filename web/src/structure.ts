@@ -1,6 +1,5 @@
 import { PART_VARIANT, parsePartContainer } from "../../src/model/doc";
 import type { PartInfo, ScreenInfo } from "../../src/model/structure";
-import type { Element } from "../../src/model/types";
 import type { LineMapEntry } from "../../src/wf/generate";
 
 /** Pure helpers for screens, variants and parts in the web app (M4). */
@@ -17,42 +16,12 @@ export function variantTitle(letter: string, name: string): string {
   return `${letter} - ${n}`;
 }
 
-export interface Diff {
-  /** in `other`, not in the base */
-  added: string[];
-  /** in the base, not in `other` */
-  removed: string[];
-  /** same id, different type, rect, layer or props */
-  changed: string[];
-}
-
-function stable(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(stable).join(",")}]`;
-  if (v && typeof v === "object") {
-    const o = v as Record<string, unknown>;
-    return `{${Object.keys(o)
-      .filter((k) => o[k] !== undefined)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${stable(o[k])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(v) ?? "null";
-}
-
-const sig = (e: Element): string => stable({ type: e.type, x: e.x, y: e.y, w: e.w, h: e.h, layer: e.layer, props: e.props });
-
-/** Compare against the base (main) by element id: added, removed, changed (type, rect, layer, props). */
-export function compareElements(base: readonly Element[], other: readonly Element[]): Diff {
-  const a = new Map(base.map((e) => [e.id, e]));
-  const b = new Map(other.map((e) => [e.id, e]));
-  const diff: Diff = { added: [], removed: [], changed: [] };
-  for (const [id, e] of b) {
-    const old = a.get(id);
-    if (!old) diff.added.push(id);
-    else if (sig(old) !== sig(e)) diff.changed.push(id);
-  }
-  for (const id of a.keys()) if (!b.has(id)) diff.removed.push(id);
-  return diff;
+/**
+ * Order of a tick list after one more click: a ticked id leaves the list, an unticked one goes to the end.
+ * The first id of the list becomes main on Pick (D85).
+ */
+export function toggleTick(ticks: readonly string[], id: string): string[] {
+  return ticks.includes(id) ? ticks.filter((t) => t !== id) : [...ticks, id];
 }
 
 /**
@@ -75,7 +44,7 @@ export function partUse(p: Pick<PartInfo, "usedBy">): { screens: number; instanc
   };
 }
 
-/** True when `(screenId, variantId)` is a screen variant or part that still exists (comments of removed ones are hidden). */
+/** True when `(screenId, variantId)` is a screen variant or part that still exists. */
 export function containerExists(
   screens: readonly Pick<ScreenInfo, "id" | "variants">[],
   parts: readonly Pick<PartInfo, "id">[],

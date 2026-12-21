@@ -201,6 +201,36 @@ async function small(root: Locator, what: string): Promise<string[]> {
   return out;
 }
 
+// ---- comments (D87) ----
+
+const nav = (page: Page) => page.getByRole("navigation", { name: "Tools" });
+
+/** Comment mode, drag a region of the shown canvas, post a comment for Claude. */
+async function commentOn(s: Session, page: Page, r: Rect, text: string): Promise<void> {
+  await nav(page).getByRole("button", { name: "Comment", exact: true }).click();
+  await expect(page.locator(".hint-chip")).toHaveText("Drag to mark an area");
+  const a = await toClient(page, s.size, r.x, r.y);
+  const b = await toClient(page, s.size, r.x + r.w, r.y + r.h);
+  const p = await pointer(s, page);
+  await p.down(a.x, a.y);
+  await p.moveTo(b.x, b.y);
+  await p.up();
+  const form = page.getByRole("dialog", { name: "New comment" });
+  await expect(form).toBeVisible();
+  await form.getByRole("textbox", { name: "Comment" }).fill(text);
+  await form.getByRole("button", { name: "Post", exact: true }).click();
+  await expect(form).toBeHidden();
+  // posting opens the thread: close the panel again (the phone sheet covers the page)
+  const box = threadsBox(s, page);
+  await expect(box).toBeVisible();
+  if (s.phone) await page.locator(".backdrop").click({ position: { x: 5, y: 5 } });
+  else await nav(page).getByRole("button", { name: "Threads", exact: true }).click();
+  await expect(box).toBeHidden();
+}
+
+const threadsBox = (s: Session, page: Page): Locator =>
+  s.phone ? page.getByRole("dialog", { name: "Threads" }) : page.getByRole("complementary", { name: "Threads" });
+
 // ---- tests ----
 
 test("1: Ana adds a screen, Bob sees it; rename, duplicate, reorder, delete from the board", async ({ browser }, testInfo) => {
@@ -294,7 +324,7 @@ test("2: the LLM adds a screen and fills it, Ana's open board shows it rendered"
   }
 });
 
-test("3: variants view: three columns, badges, compare, Pick B, Keep all as screens", async ({ browser }, testInfo) => {
+test("3: variants view: three columns, badges, compare side by side, tick C then A, Pick", async ({ browser }, testInfo) => {
   const s = await session(browser, testInfo);
   try {
     await llmAdd(s, [button(20, 120, "Pay")]);
@@ -315,6 +345,16 @@ test("3: variants view: three columns, badges, compare, Pick B, Keep all as scre
     expect(edit.rejected).toEqual([]);
     await s.call("manage_variants", { action: "recommend", screen: s.screen, variant: b, summary: "B is better" });
 
+    // Ana comments on the extra button of B (D87: it moves to the new main when B is deleted)
+    await tab(s.ana, "B").click();
+    await expect(tab(s.ana, "B")).toHaveAttribute("aria-selected", "true");
+    await commentOn(s, s.ana, { x: 10, y: 290, w: 160, h: 64 }, "Move the extra button");
+    const onB = await s.call("list_comments", {});
+    expect(onB).toHaveLength(1);
+    expect(onB[0]).toMatchObject({ variant: b, status: "open" });
+    expect(onB[0].elementIds.length).toBeGreaterThan(0);
+    await tab(s.ana, "A").click();
+
     await menuGo(s.ana, "Variants");
     const box = pane(s, s.ana, "Variants", "main");
     await expect(box).toBeVisible();
@@ -328,37 +368,173 @@ test("3: variants view: three columns, badges, compare, Pick B, Keep all as scre
     await expect(col("A").getByTestId("badge-main")).toBeVisible();
     await expect(col("B").getByTestId("thumb")).toContainText("Pay B");
     await expect(col("A").getByTestId("thumb")).toContainText("Pay");
-    await s.shot(s.ana, "variants");
+    // D85: one checkbox per column (44 px target), one Pick button; no per-column Pick, no Keep all, no Discard all
+    for (const name of ["Keep all as screens", "Discard all"]) await expect(box.getByRole("button", { name, exact: false })).toHaveCount(0);
+    await expect(box.getByRole("button", { name: /^Pick [ABC]$/ })).toHaveCount(0);
+    await expect(view.getByRole("checkbox")).toHaveCount(3);
+    for (const l of ["A", "B", "C"]) {
+      const target = await col(l).locator(".var-tick").boundingBox();
+      expect(target!.height).toBeGreaterThanOrEqual(43.5);
+      expect(target!.width).toBeGreaterThanOrEqual(43.5);
+    }
+    const pick = box.getByRole("button", { name: "Pick", exact: true });
+    await expect(pick).toBeDisabled();
 
-    // compare against main: B shows a changed and an added outline, C (a plain copy) none
+    // D88: compare two variants side by side at the same scale, no highlighting
     await box.getByRole("button", { name: "Compare", exact: true }).click();
     await expect(box.getByRole("button", { name: "Compare", exact: true })).toHaveAttribute("aria-pressed", "true");
-    await expect(col("B").getByTestId("outline-changed")).toHaveCount(1);
-    await expect(col("B").getByTestId("outline-added")).toHaveCount(1);
-    await expect(col("C").locator('[data-testid^="outline-"]')).toHaveCount(0);
-    await expect(col("A").locator('[data-testid^="outline-"]')).toHaveCount(0);
-    await s.shot(s.ana, "variants-compare");
+    const sides = box.getByTestId("compare-side");
+    await expect(sides).toHaveCount(2);
+    await expect(sides.nth(0)).toContainText("Pay");
+    await expect(sides.nth(1).getByTestId("thumb")).toContainText("Pay B");
+    await box.getByRole("combobox", { name: "Compare right" }).selectOption({ label: "C" });
+    await expect(sides.nth(1).getByTestId("thumb")).not.toContainText("Pay B");
+    await box.getByRole("combobox", { name: "Compare right" }).selectOption({ label: "B" });
+    const w0 = (await sides.nth(0).getByTestId("thumb").boundingBox())!;
+    const w1 = (await sides.nth(1).getByTestId("thumb").boundingBox())!;
+    expect(Math.abs(w0.width - w1.width)).toBeLessThan(1);
+    expect(Math.abs(w0.height - w1.height)).toBeLessThan(1);
+    await expect(box.locator('[data-testid^="outline-"]')).toHaveCount(0);
+    await s.ana.screenshot({ path: `${SHOTS}/m4-d85-${testInfo.project.name}-compare.png` });
+    await box.getByRole("button", { name: "Compare", exact: true }).click();
+    await expect(sides).toHaveCount(0);
 
-    // Pick B: B becomes the main variant and opens
-    await box.getByRole("button", { name: "Pick B", exact: true }).click();
+    // tick C, then A: C becomes main, A stays, B (unticked) is deleted after a confirm
+    await col("C").getByRole("checkbox", { name: "Keep C" }).check();
+    await col("A").getByRole("checkbox", { name: "Keep A" }).check();
+    await expect(col("C").getByTestId("tick-note")).toHaveText("Keep - will be main");
+    await expect(col("A").getByTestId("tick-note")).toHaveText("Keep - stays a variant");
+    await expect(col("B").getByTestId("tick-note")).toHaveText("Keep");
+    await s.ana.screenshot({ path: `${SHOTS}/m4-d85-${testInfo.project.name}-variants.png` });
+    await pick.click();
+    const confirm = box.getByRole("alertdialog", { name: "Delete 1 variant?" });
+    await expect(confirm).toBeVisible();
+    expect((await read(s, { variant: b })).variant).toBe(b); // nothing deleted before the confirm
+    await s.ana.screenshot({ path: `${SHOTS}/m4-d85-${testInfo.project.name}-confirm.png` });
+    await confirm.getByRole("button", { name: "Confirm delete", exact: true }).click();
     await expect(box).toBeHidden();
-    await expect.poll(async () => (await read(s)).variant).toBe(b);
+
+    await expect.poll(async () => ((await screensOf(s))[0] as Json).main).toBe(c);
+    const shown = (await screensOf(s))[0] as Json;
+    expect(shown.variants.map((v: Json) => v.id).sort()).toEqual(["main", c].sort());
+    expect((await read(s)).variant).toBe(c);
+    // letters follow the order of the variants that are left: A (old main) and B (the old C, now main)
+    await expect(s.ana.getByRole("tab")).toHaveCount(2);
     await expect(tab(s.ana, "B")).toHaveAttribute("aria-selected", "true");
     await expect(tab(s.ana, "B")).toContainText("main");
     await expect(tab(s.bob, "B")).toContainText("main");
-    expect(((await screensOf(s))[0] as Json).main).toBe(b);
+    await expect(tab(s.bob, "A")).not.toContainText("main");
+    await expect(tab(s.bob, "C")).toHaveCount(0);
 
-    // Keep all as screens: the two others become screens of their own
-    await menuGo(s.ana, "Variants");
-    await box.getByRole("button", { name: "Keep all as screens", exact: true }).click();
-    await expect.poll(async () => (await screensOf(s)).length).toBe(3);
-    const board = pane(s, s.ana, "All screens", "main");
-    await expect(cards(board)).toHaveCount(3);
-    const after = await screensOf(s);
-    expect(after[0]!.variants).toHaveLength(1);
-    expect(after[0]!.main).toBe(b);
-    await expect(switcher(s.bob)).toHaveText(/ of 3$/);
-    await s.shot(s.ana, "keep-all");
+    // D87: the comment on B moved to the new main as an area comment
+    const moved = await s.call("list_comments", {});
+    expect(moved).toHaveLength(1);
+    expect(moved[0]).toMatchObject({ variant: c, status: "open", elementIds: [], body: "Move the extra button" });
+  } finally {
+    await s.close();
+  }
+});
+
+test("3b: switcher ⋯ menu: rename, duplicate, move, delete; a deleted screen's thread is resolved and listed", async ({ browser }, testInfo) => {
+  test.setTimeout(120_000);
+  const s = await session(browser, testInfo);
+  try {
+    const [first] = await screenNames(s);
+    const two = (await s.call("manage_screens", { action: "add", name: "Second", summary: "second" })).screen as string;
+    await expect.poll(() => screenNames(s)).toEqual([first, "Second"]);
+    const page = s.ana;
+    // after the CDP touch drag of the comment, Playwright's tap gets no click on the phone: use clicks from here on
+    const press = (_s: Session, loc: Locator) => loc.click();
+
+    // Ana opens Second and comments on it
+    await press(s, switcher(page));
+    await press(s, page.getByRole("menuitem", { name: "Second", exact: true }));
+    await expect(switcher(page)).toHaveText(/Second - 2 of 2$/);
+    await commentOn(s, page, { x: 20, y: 100, w: 120, h: 60 }, "Is this screen needed?");
+    const before = await s.call("list_comments", {});
+    expect(before).toHaveLength(1);
+    expect(before[0]).toMatchObject({ screen: two, status: "open", containerGone: false });
+
+    const more = (name: string) => page.getByRole("button", { name: `More for ${name}`, exact: true });
+    const item = (name: string) => page.getByRole("menuitem", { name, exact: true });
+    const openMore = async (name: string) => {
+      if (!(await page.getByRole("menu", { name: "Screens" }).isVisible())) await press(s, switcher(page));
+      await press(s, more(name));
+    };
+
+    // the ⋯ button is a 44 px target
+    await press(s, switcher(page));
+    const b = (await more("Second").boundingBox())!;
+    expect(b.width).toBeGreaterThanOrEqual(43.5);
+    expect(b.height).toBeGreaterThanOrEqual(43.5);
+    await expect(more(first!)).toBeVisible();
+    await press(s, more("Second"));
+    for (const name of ["Rename", "Duplicate", "Move up", "Move down", "Delete"]) {
+      const it = item(name);
+      await expect(it).toBeVisible();
+      const r = (await it.boundingBox())!;
+      expect(r.height).toBeGreaterThanOrEqual(43.5);
+    }
+    await expect(item("Move down")).toBeDisabled();
+    await expect(item("Move up")).toBeEnabled();
+    await page.screenshot({ path: `${SHOTS}/m4-d85-${testInfo.project.name}-switcher-more.png` });
+
+    // rename
+    await press(s, item("Rename"));
+    const field = page.getByRole("textbox", { name: "Screen name" });
+    await field.fill("Checkout");
+    await field.press("Enter");
+    await expect.poll(() => screenNames(s)).toEqual([first, "Checkout"]);
+
+    // duplicate: right after, "<name> copy"
+    await openMore("Checkout");
+    await press(s, item("Duplicate"));
+    await expect.poll(() => screenNames(s)).toEqual([first, "Checkout", "Checkout copy"]);
+
+    // move up, then down
+    await openMore("Checkout copy");
+    await press(s, item("Move up"));
+    await expect.poll(() => screenNames(s)).toEqual([first, "Checkout copy", "Checkout"]);
+    await openMore("Checkout copy");
+    await press(s, item("Move down"));
+    await expect.poll(() => screenNames(s)).toEqual([first, "Checkout", "Checkout copy"]);
+
+    // delete asks first; Cancel keeps it
+    await openMore("Checkout copy");
+    await press(s, item("Delete"));
+    await expect(page.getByRole("alertdialog", { name: "Delete Checkout copy?" })).toBeVisible();
+    await press(s, page.getByRole("button", { name: "Cancel", exact: true }));
+    expect(await screenNames(s)).toHaveLength(3);
+    await openMore("Checkout copy");
+    await press(s, item("Delete"));
+    await press(s, page.getByRole("button", { name: "Confirm delete", exact: true }));
+    await expect.poll(() => screenNames(s)).toEqual([first, "Checkout"]);
+    await expect(switcher(s.bob)).toHaveText(/ of 2$/);
+
+    // delete the screen with the comment
+    await openMore("Checkout");
+    await press(s, item("Delete"));
+    await press(s, page.getByRole("button", { name: "Confirm delete", exact: true }));
+    await expect.poll(() => screenNames(s)).toEqual([first]);
+
+    // the LLM still lists the thread, resolved and flagged; nothing is open
+    expect(await s.call("list_comments", {})).toEqual([]);
+    const done = await s.call("list_comments", { status: "resolved" });
+    expect(done).toHaveLength(1);
+    expect(done[0]).toMatchObject({ id: before[0].id, screen: two, status: "resolved", body: "Is this screen needed?", containerGone: true });
+
+    // the thread list shows it under resolved with a note
+    if (await page.getByRole("menu", { name: "Screens" }).isVisible()) await page.keyboard.press("Escape");
+    const box = threadsBox(s, page);
+    if (!(await box.isVisible())) await nav(page).getByRole("button", { name: "Threads", exact: true }).click();
+    await expect(box).toBeVisible();
+    await box.getByRole("checkbox", { name: /Show resolved/ }).check();
+    const row = box.getByRole("button", { name: /Is this screen needed\?/ });
+    await expect(row).toContainText("Screen deleted");
+    await s.ana.screenshot({ path: `${SHOTS}/m4-d85-${testInfo.project.name}-screen-deleted.png` });
+    await row.click();
+    await expect(box.getByTestId("gone-note")).toHaveText("Screen deleted");
+    await expect(box.getByRole("textbox", { name: "Reply" })).toHaveCount(0);
   } finally {
     await s.close();
   }

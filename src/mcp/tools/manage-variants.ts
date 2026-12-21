@@ -1,14 +1,25 @@
 import { z } from "zod";
-import { createVariant, deleteVariant, listScreens, promoteVariant, renameVariant, setRecommended, variantToScreen } from "../../model/structure.js";
+import {
+  createVariant,
+  deleteVariant,
+  listScreens,
+  pickVariants,
+  promoteVariant,
+  renameVariant,
+  setRecommended,
+  variantToScreen,
+} from "../../model/structure.js";
+import type { HostedDoc } from "../../server/host.js";
 import { checkBase, originOf, rejectIfHumanEdited, requireDoc, resolveTarget, touchLlm, type ToolContext } from "../context.js";
 
 export const manageVariantsDescription =
-  'Create, rename, promote, delete or recommend the variants (alternative versions) of a screen, or turn one into its own screen, in one transaction. action "create": a copy of `from` (default: the main variant), named `name` (default B, C, ...); returns the new variant id; for 3 options call it 3 times. "rename": variant, name. "promote": variant becomes the main variant. "delete": variant (never the main or the last one); needs `base`. "recommend": variant gets the "Claude prefers" badge (the others lose it); without `variant` the badge is removed. "to_screen": variant becomes a new screen after this one and leaves this screen; needs `base`. delete and to_screen need the `base` of your last read_canvas and are rejected when a human changed an element in that variant after it. Returns {ok, action, screen, variant?, new_screen?, variants, base}.';
+  'Create, rename, promote, delete or recommend the variants (alternative versions) of a screen, or turn one into its own screen, in one transaction. action "create": a copy of `from` (default: the main variant), named `name` (default B, C, ...); returns the new variant id; for 3 options call it 3 times. "rename": variant, name. "promote": variant becomes the main variant. "delete": variant (never the main or the last one); needs `base`. "recommend": variant gets the "Claude prefers" badge (the others lose it); without `variant` the badge is removed. "to_screen": variant becomes a new screen after this one and leaves this screen; needs `base`. "pick": `variants` lists the ones to keep; the first becomes main, the others stay, every other variant of the screen is deleted; needs `base`. delete, pick and to_screen need the `base` of your last read_canvas and are rejected when a human changed an element in a variant they would delete after it; delete and pick are also rejected when a human created a variant they would delete after it. Comments of a deleted variant move to the main variant as area comments. Returns {ok, action, screen, variant?, new_screen?, variants, base}.';
 
 export const manageVariantsShape = {
-  action: z.enum(["create", "rename", "promote", "delete", "recommend", "to_screen"]),
+  action: z.enum(["create", "rename", "promote", "delete", "recommend", "to_screen", "pick"]),
   screen: z.string().describe("Screen id or name"),
   variant: z.string().optional().describe("Variant id or name (rename, promote, delete, recommend, to_screen)"),
+  variants: z.array(z.string()).optional().describe("pick: variants (ids or names) to keep; the first becomes main"),
   from: z.string().optional().describe("create: variant to copy; default: the main variant"),
   name: z.string().min(1).optional().describe("Name (create, rename)"),
   base: z.number().int().optional().describe("`base` of your last read_canvas; required for delete and to_screen"),
@@ -27,6 +38,16 @@ export interface ManageVariantsResult {
   base: number;
 }
 
+/** D11 for structure: variants a human created after `base` were never seen by the LLM; deleting them is refused. */
+function rejectIfHumanVariants(doc: HostedDoc, base: number, screen: string, variantIds: readonly string[]): void {
+  const hit = doc.humanVariantsAddedSince(screen, variantIds, base);
+  if (hit.length > 0) {
+    throw new Error(
+      `${hit.length === 1 ? "variant was" : "variants were"} created by a human after your last read: ${hit.join(", ")}. Nothing was applied. Call read_canvas again and work from the current version.`,
+    );
+  }
+}
+
 function need<T>(value: T | undefined, what: string, action: string): T {
   if (value === undefined) throw new Error(`${action} needs \`${what}\``);
   return value;
@@ -35,9 +56,10 @@ function need<T>(value: T | undefined, what: string, action: string): T {
 export function manageVariants(
   ctx: ToolContext,
   args: {
-    action: "create" | "rename" | "promote" | "delete" | "recommend" | "to_screen";
+    action: "create" | "rename" | "promote" | "delete" | "recommend" | "to_screen" | "pick";
     screen: string;
     variant?: string | undefined;
+    variants?: string[] | undefined;
     from?: string | undefined;
     name?: string | undefined;
     base?: number | undefined;
@@ -72,12 +94,27 @@ export function manageVariants(
       const base = need(args.base, "base", "delete");
       checkBase(doc, base);
       rejectIfHumanEdited(doc, base, { prefixes: [`${screen}/${variant}/`] });
+      rejectIfHumanVariants(doc, base, screen, [variant]);
       deleteVariant(ydoc, screen, variant, origin);
       break;
     }
     case "recommend": {
       if (args.variant !== undefined) variant = variantOf("recommend");
       setRecommended(ydoc, screen, variant ?? null, origin);
+      break;
+    }
+    case "pick": {
+      const names = need(args.variants, "variants", "pick");
+      if (names.length === 0) throw new Error("pick needs at least one variant in `variants`");
+      const ids = names.map((n) => resolveTarget(doc, screen, n).variantId);
+      const base = need(args.base, "base", "pick");
+      checkBase(doc, base);
+      const keep = new Set(ids);
+      const doomed = (listScreens(ydoc).find((s) => s.id === screen)?.variants ?? []).filter((v) => !keep.has(v.id));
+      rejectIfHumanEdited(doc, base, { prefixes: doomed.map((v) => `${screen}/${v.id}/`) });
+      rejectIfHumanVariants(doc, base, screen, doomed.map((v) => v.id));
+      pickVariants(ydoc, screen, ids, origin);
+      variant = ids[0];
       break;
     }
     case "to_screen": {

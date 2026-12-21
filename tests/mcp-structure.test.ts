@@ -15,7 +15,7 @@ import { suggest } from "../src/mcp/tools/suggest.js";
 import { writeWf } from "../src/mcp/tools/write-wf.js";
 import { createComment, readSuggestions, type AuthorRef } from "../src/model/comments.js";
 import { getVariant, getVariantElements, listElements, partContainerId, type YElement } from "../src/model/doc.js";
-import { deleteVariant, listParts, listScreens, promoteVariant } from "../src/model/structure.js";
+import { createVariant, deleteVariant, listParts, listScreens, promoteVariant } from "../src/model/structure.js";
 import * as Y from "yjs";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -532,8 +532,78 @@ describe("suggest on parts", () => {
   });
 });
 
-describe("suggestions and comments of removed containers (OQ-63)", () => {
-  it("a pending suggestion on a deleted variant becomes stale; its comment is hidden from list_comments and get_context", async () => {
+describe("manage_variants pick (D85)", () => {
+  async function three() {
+    const { ctx, screen } = await open();
+    const { id } = withButton(ctx, screen);
+    const b = manageVariants(ctx, { action: "create", screen, summary: "x" }).variant!;
+    const c = manageVariants(ctx, { action: "create", screen, summary: "x" }).variant!;
+    return { ctx, screen, id, b, c };
+  }
+
+  it("the first becomes main, the others listed stay, the rest is deleted; ids or names", async () => {
+    const { ctx, screen, b, c } = await three();
+    const r = manageVariants(ctx, { action: "pick", screen, variants: ["C", "main"], base: hosted(ctx).seq, summary: "x" });
+    expect(r.variant).toBe(c);
+    expect(r.variants).toEqual([
+      expect.objectContaining({ id: "main", main: false }),
+      expect.objectContaining({ id: c, main: true }),
+    ]);
+    expect(r.variants.map((v) => v.id)).not.toContain(b);
+  });
+
+  it("needs variants and base; unknown variants and an empty list are errors", async () => {
+    const { ctx, screen, b } = await three();
+    const base = hosted(ctx).seq;
+    expect(() => manageVariants(ctx, { action: "pick", screen, base, summary: "x" })).toThrow(/pick needs `variants`/);
+    expect(() => manageVariants(ctx, { action: "pick", screen, variants: [], base, summary: "x" })).toThrow(/at least one/);
+    expect(() => manageVariants(ctx, { action: "pick", screen, variants: [b], summary: "x" })).toThrow(/pick needs `base`/);
+    expect(() => manageVariants(ctx, { action: "pick", screen, variants: ["nope"], base, summary: "x" })).toThrow();
+    expect(listScreens(hosted(ctx).ydoc)[0]!.variants).toHaveLength(3);
+  });
+
+  it("rejected when a human changed an element of a variant it would delete after base", async () => {
+    const { ctx, screen, id, b, c } = await three();
+    const base = hosted(ctx).seq;
+    humanEdit(ctx, screen, b, id, (m) => m.set("y", 77));
+    expect(() => manageVariants(ctx, { action: "pick", screen, variants: [c], base, summary: "x" })).toThrow(
+      new RegExp(`changed by a human after your last read: ${screen}/${b}/${id}`),
+    );
+    expect(listScreens(hosted(ctx).ydoc)[0]!.variants).toHaveLength(3);
+    // that variant is kept: the human edit does not matter, and one in a variant that is kept never blocks
+    manageVariants(ctx, { action: "pick", screen, variants: [c, b], base, summary: "x" });
+    expect(listScreens(hosted(ctx).ydoc)[0]!.variants.map((v) => v.id)).toEqual([b, c]);
+  });
+
+  it("rejected (pick and delete) when a human created a variant it would delete after base; kept ones and its own are fine", async () => {
+    const { ctx, screen, b, c } = await three();
+    const base = hosted(ctx).seq;
+    const h = createVariant(hosted(ctx).ydoc, screen, "main", {}, "human:test");
+    const msg = new RegExp(`created by a human after your last read: ${h}`);
+    expect(() => manageVariants(ctx, { action: "pick", screen, variants: [c], base, summary: "x" })).toThrow(msg);
+    expect(() => manageVariants(ctx, { action: "delete", screen, variant: h, base, summary: "x" })).toThrow(msg);
+    expect(listScreens(hosted(ctx).ydoc)[0]!.variants).toHaveLength(4);
+    // the human variant is kept: variants the LLM created itself (b) may go
+    manageVariants(ctx, { action: "pick", screen, variants: [c, h], base, summary: "x" });
+    expect(listScreens(hosted(ctx).ydoc)[0]!.variants.map((v) => v.id).sort()).toEqual([c, h].sort());
+    expect(b).not.toBe(h);
+    // after a fresh read (base) the human variant may be deleted
+    manageVariants(ctx, { action: "delete", screen, variant: h, base: hosted(ctx).seq, summary: "x" });
+    expect(listScreens(hosted(ctx).ydoc)[0]!.variants.map((v) => v.id)).toEqual([c]);
+  });
+
+  it("comments of the deleted variants move to the new main as area comments", async () => {
+    const { ctx, screen, id, b, c } = await three();
+    const doc = hosted(ctx).ydoc;
+    const cm = createComment(doc, { screen, variant: b, region: { x: 1, y: 2, w: 30, h: 30 }, elementIds: [id], author: ana, body: "hmm" }, "human:ana");
+    manageVariants(ctx, { action: "pick", screen, variants: [c], base: hosted(ctx).seq, summary: "x" });
+    const t = listComments(ctx, {}).find((x) => x.id === cm)!;
+    expect(t).toMatchObject({ screen, variant: c, region: { x: 1, y: 2, w: 30, h: 30 }, elementIds: [], orphaned: false });
+  });
+});
+
+describe("suggestions and comments of removed containers (D87)", () => {
+  it("a pending suggestion on a deleted variant becomes stale; its comment moves to main as an area comment", async () => {
     const { ctx, screen } = await open();
     const { id } = withButton(ctx, screen);
     const b = manageVariants(ctx, { action: "create", screen, summary: "x" }).variant!;
@@ -549,19 +619,22 @@ describe("suggestions and comments of removed containers (OQ-63)", () => {
 
     manageVariants(ctx, { action: "delete", screen, variant: b, base: hosted(ctx).seq, summary: "x" });
     expect(readSuggestions(hosted(ctx).ydoc)[0]!.status).toBe("stale");
-    expect(listComments(ctx, {}).map((t) => t.id)).toEqual([keep]);
-    expect(getContext(ctx).openComments).toBe(1);
-    // the comment itself is still in the doc
-    expect(hosted(ctx).ydoc.getMap("comments").has(comment)).toBe(true);
+    // both are still listed; the moved one sits on main, anchored to nothing
+    const threads = listComments(ctx, {});
+    expect(threads.map((t) => t.id).sort()).toEqual([comment, keep].sort());
+    expect(threads.find((t) => t.id === comment)).toMatchObject({ variant: "main", elementIds: [], orphaned: false, containerGone: false });
+    expect(getContext(ctx).openComments).toBe(2);
   });
 
-  it("a deleted screen: same", async () => {
+  it("a deleted screen: its comment is resolved, still listed and flagged; get_context does not count it", async () => {
     const { ctx, screen } = await open();
     const two = manageScreens(ctx, { action: "add", name: "Two", summary: "x" }).screen;
-    createComment(hosted(ctx).ydoc, { screen: two, variant: "main", region: { x: 0, y: 0, w: 50, h: 50 }, elementIds: [], author: ana, body: "hmm" }, "human:ana");
+    const cm = createComment(hosted(ctx).ydoc, { screen: two, variant: "main", region: { x: 0, y: 0, w: 50, h: 50 }, elementIds: [], author: ana, body: "hmm" }, "human:ana");
     expect(listComments(ctx, {})).toHaveLength(1);
     manageScreens(ctx, { action: "delete", screen: two, base: hosted(ctx).seq, summary: "x" });
     expect(listComments(ctx, {})).toHaveLength(0);
+    expect(listComments(ctx, { status: "resolved" })).toEqual([expect.objectContaining({ id: cm, screen: two, status: "resolved", body: "hmm", containerGone: true })]);
+    expect(getContext(ctx).openComments).toBe(0);
     expect(screen).toBeDefined();
   });
 });
@@ -794,7 +867,7 @@ describe("review fixes", () => {
     expect(writeWf(ctx, { screen, base: hosted(ctx).seq, summary: "x", text: readCanvas(ctx, { screen }).text! }).ok).toBe(true);
   });
 
-  it("3: two people removing the last variants of a screen at once: the host drops the empty screen", async () => {
+  it("3: two people removing the last variants of a screen at once: the host brings the last one back from its shadow", async () => {
     const { ctx, screen } = await open();
     const other = manageScreens(ctx, { action: "add", name: "Two", summary: "x" }).screen;
     const b = manageVariants(ctx, { action: "create", screen, summary: "x" }).variant!;
@@ -807,22 +880,24 @@ describe("review fixes", () => {
     promoteVariant(host.ydoc, screen, b, "human:bob");
     deleteVariant(host.ydoc, screen, "main", "human:bob");
     Y.applyUpdate(host.ydoc, Y.encodeStateAsUpdate(remote, Y.encodeStateVector(host.ydoc)), "remote");
-    expect(host.ydoc.getMap("screens").has(screen)).toBe(false);
-    expect(listScreens(host.ydoc).map((s) => s.id)).toEqual([other]);
-    expect(readCanvas(ctx, {}).screen).toBe(other);
+    const screens = listScreens(host.ydoc);
+    expect(screens.map((s) => s.id).sort()).toEqual([screen, other].sort());
+    expect(screens.find((s) => s.id === screen)).toMatchObject({ main: b });
+    expect(screens.find((s) => s.id === screen)!.variants.map((v) => v.id)).toEqual([b]);
   });
 
-  it("3: when no screen is left the default screen comes back", async () => {
+  it("3: a screen that came without any variant (no shadow) is dropped; when no screen is left the default screen comes back", async () => {
     const { ctx, screen } = await open();
     const host = hosted(ctx);
-    const remote = new Y.Doc();
-    Y.applyUpdate(remote, Y.encodeStateAsUpdate(host.ydoc));
-    const b = manageVariants(ctx, { action: "create", screen, summary: "x" }).variant!;
-    Y.applyUpdate(remote, Y.encodeStateAsUpdate(host.ydoc, Y.encodeStateVector(remote)));
-    deleteVariant(remote, screen, b, "human:ana");
-    promoteVariant(host.ydoc, screen, b, "human:bob");
-    deleteVariant(host.ydoc, screen, "main", "human:bob");
-    Y.applyUpdate(host.ydoc, Y.encodeStateAsUpdate(remote, Y.encodeStateVector(host.ydoc)), "remote");
+    // the only screen goes and one without any variant (so without a shadow) arrives
+    host.ydoc.transact(() => {
+      const screens = host.ydoc.getMap<Y.Map<unknown>>("screens");
+      screens.delete(screen);
+      const ghost = new Y.Map<unknown>();
+      screens.set("ghost1", ghost);
+      ghost.set("name", "Ghost");
+      ghost.set("variants", new Y.Map<unknown>());
+    }, "remote");
     const screens = listScreens(host.ydoc);
     expect(screens).toHaveLength(1);
     expect(screens[0]).toMatchObject({ name: "Screen 1", main: "main" });

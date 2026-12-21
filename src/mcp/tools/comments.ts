@@ -6,7 +6,7 @@ import { LLM_AUTHOR, readThreads, threadById, type ThreadOut } from "../threads.
 const statusEnum = z.enum(["open", "working", "resolved"]);
 
 export const listCommentsDescription =
-  'The comment threads on the canvas: [{id, n (pin number), screen, variant, region, elementIds (as read_canvas returns them; may be empty), body, status: "open"|"working"|"resolved", assignee, replies, orphaned, suggestions}]. Default: every thread that is not resolved. wait_for_comments tells you about new ones; use this to see them all.';
+  'The comment threads on the canvas: [{id, n (pin number), screen, variant, region, elementIds (as read_canvas returns them; may be empty), body, status: "open"|"working"|"resolved", assignee, replies, orphaned, containerGone, suggestions}]. containerGone: the screen or part of the comment was deleted; the thread was resolved by that and stays for reading. Default: every thread that is not resolved. wait_for_comments tells you about new ones; use this to see them all.';
 
 export const listCommentsShape = {
   status: statusEnum.optional().describe("Only threads with this status"),

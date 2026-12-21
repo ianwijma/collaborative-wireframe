@@ -22,6 +22,8 @@ export interface ThreadOut extends Omit<CommentPlain, "elementIds"> {
   /** pin number on its screen/variant */
   n: number;
   orphaned: boolean;
+  /** its screen or part was deleted (the thread is resolved and read-only history) */
+  containerGone: boolean;
   suggestions: Array<{ id: string; status: SuggestionStatus; summary: string }>;
 }
 
@@ -67,14 +69,16 @@ export function readThreads(doc: HostedDoc): ThreadOut[] {
     }
     return ids;
   };
-  // OQ-63: comments of a deleted screen/variant/part stay in the doc but are hidden here
-  return comments.filter((c) => getVariant(doc.ydoc, c.screen, c.variant) !== undefined).map((c) => {
+  // D87: comments of a deleted screen/part are resolved by the delete and stay readable (`containerGone`)
+  return comments.map((c) => {
     const t = { screenId: c.screen, variantId: c.variant };
+    const containerGone = getVariant(doc.ydoc, c.screen, c.variant) === undefined;
     return {
       ...c,
       elementIds: c.elementIds.map((id) => exposeId(t, id)),
       n: pins.get(c.id) ?? 0,
-      orphaned: isOrphaned(c, idsOf(c.screen, c.variant)),
+      orphaned: !containerGone && isOrphaned(c, idsOf(c.screen, c.variant)),
+      containerGone,
       suggestions: suggestions.filter((s) => s.commentId === c.id).map((s) => ({ id: s.id, status: s.status, summary: s.summary })),
     };
   });

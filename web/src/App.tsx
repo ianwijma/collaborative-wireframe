@@ -13,7 +13,7 @@ import {
 } from "../../src/model/comments";
 import { PART_TYPE } from "../../src/catalog/catalog";
 import { addScreen } from "../../src/model/doc";
-import { createVariant } from "../../src/model/structure";
+import { createVariant, deleteScreen, duplicateScreen, renameScreen, reorderScreen } from "../../src/model/structure";
 import { Board } from "./Board";
 import { artMargin, Canvas } from "./Canvas";
 import { MenuButton, type MenuItemId } from "./Menu";
@@ -205,11 +205,18 @@ export function App() {
   const shownThreads = threads.filter((c) => c.status !== "resolved" || showResolved || c.id === threadId);
   const origin = profile ? `human:${profile.id}` : "human";
   const me = profile ? authorOf(profile) : undefined;
-  // comments of a removed screen, variant or part stay in the doc but are not shown (OQ-63)
-  const liveComments = view
-    ? data.comments.filter((c) => containerExists(view.screens, view.parts, c.screen, c.variant))
-    : data.comments;
+  // D87: comments of a deleted screen or part were resolved by the delete; the thread list keeps them, read-only
+  const goneThreads = view ? data.comments.filter((c) => !containerExists(view.screens, view.parts, c.screen, c.variant)) : [];
+  const gone = new Map(goneThreads.map((c) => [c.id, c.screen.startsWith("@part:") ? "Part deleted" : "Screen deleted"]));
 
+  /** a structure change from the switcher; it can fail when someone else changed the structure first */
+  const structureRun = (fn: () => void) => {
+    try {
+      fn();
+    } catch {
+      // the screen is gone or it was the last one; the list refreshes on its own
+    }
+  };
   const addNewScreen = () => {
     if (!ydoc) return;
     const made: { screenId?: string; variantId?: string } = {};
@@ -433,7 +440,8 @@ export function App() {
   const pct = Math.round(zoom * 100);
 
   const threadProps = {
-    threads,
+    threads: [...threads, ...goneThreads],
+    gone,
     pins,
     orphaned,
     suggestions: data.suggestions,
@@ -501,6 +509,10 @@ export function App() {
             onPick={(sid, vid) => go(M.wantOf(sid, vid))}
             onAdd={addNewScreen}
             onBack={backFromPart}
+            onRename={(id, name) => ydoc && structureRun(() => renameScreen(ydoc, id, name, origin))}
+            onDuplicate={(id) => ydoc && structureRun(() => duplicateScreen(ydoc, id, origin))}
+            onMove={(id, before) => ydoc && structureRun(() => reorderScreen(ydoc, id, before, origin))}
+            onDelete={(id) => ydoc && structureRun(() => deleteScreen(ydoc, id, origin))}
           />
         }
         status={status}
@@ -553,7 +565,7 @@ export function App() {
           </>
         )}
         <div className="canvas-wrap">
-          <ListeningBanner peers={peers} comments={liveComments} />
+          <ListeningBanner peers={peers} comments={data.comments} />
           {view && curScreen && curScreen.variants.length >= 2 && (
             <VariantTabs
               screen={curScreen}
@@ -628,8 +640,6 @@ export function App() {
                 screenId={view.screenId}
                 phone={phone}
                 onPick={(vid) => go(M.wantOf(view.screenId, vid))}
-                onKeepAll={() => go(M.wantOf(view.screenId, curScreen?.main ?? view.variantId, "board"))}
-                onDiscarded={() => go(M.wantOf(view.screenId, curScreen?.main ?? view.variantId))}
               />
             </Pane>
           )}

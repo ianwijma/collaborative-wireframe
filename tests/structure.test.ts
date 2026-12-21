@@ -12,6 +12,7 @@ import {
   partContainerId,
   plainToElement,
 } from "../src/model/doc.js";
+import { createComment, readComments, setCommentStatus } from "../src/model/comments.js";
 import { applyOps } from "../src/model/ops.js";
 import {
   addPartInstance,
@@ -24,6 +25,7 @@ import {
   duplicateScreen,
   listParts,
   listScreens,
+  pickVariants,
   promoteVariant,
   renamePart,
   renameScreen,
@@ -234,6 +236,91 @@ describe("variants", () => {
     expect(() => deleteVariant(doc, s1, "main", O)).toThrow(/main/);
     deleteVariant(doc, s1, b, O);
     expect(listScreens(doc)[0]!.variants.map((v) => v.id)).toEqual(["main"]);
+  });
+
+  it("pickVariants: first = main, others in the list stay, the rest is deleted, one transaction", () => {
+    const { doc, s1 } = seed();
+    const b = createVariant(doc, s1, null, {}, O);
+    const c = createVariant(doc, s1, null, {}, O);
+    let txs = 0;
+    doc.on("afterTransaction", () => txs++);
+    const deleted = pickVariants(doc, s1, [c, "main"], O);
+    expect(txs).toBe(1);
+    expect(deleted).toEqual([b]);
+    const info = listScreens(doc)[0]!;
+    expect(info.main).toBe(c);
+    expect(info.variants.map((v) => v.id)).toEqual(["main", c]);
+  });
+
+  it("pickVariants: one variant = delete all others; all = only a new main; errors change nothing", () => {
+    const { doc, s1 } = seed();
+    const b = createVariant(doc, s1, null, {}, O);
+    expect(() => pickVariants(doc, s1, [], O)).toThrow(/at least one/);
+    expect(() => pickVariants(doc, s1, [b, "nope"], O)).toThrow(/unknown variant/);
+    expect(() => pickVariants(doc, "nope", [b], O)).toThrow(/unknown screen/);
+    expect(listScreens(doc)[0]!.variants).toHaveLength(2);
+    expect(listScreens(doc)[0]!.main).toBe("main");
+    expect(pickVariants(doc, s1, ["main", b], O)).toEqual([]);
+    expect(pickVariants(doc, s1, [b], O)).toEqual(["main"]);
+    expect(listScreens(doc)[0]).toMatchObject({ main: b });
+    expect(listScreens(doc)[0]!.variants.map((v) => v.id)).toEqual([b]);
+  });
+
+  describe("comments of removed containers (D87)", () => {
+    const ana = { id: "u-ana", name: "Ana", kind: "human" as const };
+    const mk = (doc: Y.Doc, screen: string, variant: string, elementIds: string[] = ["aaaaaa"]) =>
+      createComment(doc, { screen, variant, region: { x: 5, y: 6, w: 40, h: 30 }, elementIds, author: ana, body: "hi" }, "human:ana");
+    const find = (doc: Y.Doc, id: string) => readComments(doc).find((c) => c.id === id)!;
+
+    it("deleteVariant moves its comments to main: region kept, elementIds cleared, status kept", () => {
+      const { doc, s1 } = seed();
+      const b = createVariant(doc, s1, null, {}, O);
+      const onB = mk(doc, s1, b);
+      const onMain = mk(doc, s1, "main");
+      setCommentStatus(doc, onB, "working", O);
+      deleteVariant(doc, s1, b, O);
+      expect(find(doc, onB)).toMatchObject({ screen: s1, variant: "main", region: { x: 5, y: 6, w: 40, h: 30 }, elementIds: [], status: "working" });
+      expect(find(doc, onMain).elementIds).toEqual(["aaaaaa"]);
+    });
+
+    it("pickVariants moves the comments of every deleted variant to the new main", () => {
+      const { doc, s1 } = seed();
+      const b = createVariant(doc, s1, null, {}, O);
+      const c = createVariant(doc, s1, null, {}, O);
+      const onB = mk(doc, s1, b);
+      const onC = mk(doc, s1, c);
+      const onMain = mk(doc, s1, "main");
+      pickVariants(doc, s1, [c], O);
+      expect(find(doc, onB)).toMatchObject({ variant: c, elementIds: [] });
+      expect(find(doc, onC)).toMatchObject({ variant: c, elementIds: ["aaaaaa"] });
+      expect(find(doc, onMain)).toMatchObject({ variant: c, elementIds: [] });
+    });
+
+    it("deleteScreen resolves its comments (kept, readable); other screens are not touched", () => {
+      const { doc, s1 } = seed();
+      const s2 = duplicateScreen(doc, s1, O);
+      const gone = mk(doc, s2, "main");
+      const keep = mk(doc, s1, "main");
+      deleteScreen(doc, s2, O);
+      expect(find(doc, gone)).toMatchObject({ screen: s2, status: "resolved", body: "hi", elementIds: ["aaaaaa"] });
+      expect(find(doc, keep).status).toBe("open");
+    });
+
+    it("deletePart resolves the comments of the part", () => {
+      const { doc } = seed();
+      const pid = createPart(doc, { name: "Header" }, O);
+      const c = mk(doc, partContainerId(pid), PART_VARIANT, []);
+      deletePart(doc, pid, O);
+      expect(find(doc, c).status).toBe("resolved");
+    });
+
+    it("variantToScreen takes the comments of the variant to the new screen", () => {
+      const { doc, s1 } = seed();
+      const b = createVariant(doc, s1, null, {}, O);
+      const c = mk(doc, s1, b);
+      const ns = variantToScreen(doc, s1, b, O);
+      expect(find(doc, c)).toMatchObject({ screen: ns, variant: b, elementIds: ["aaaaaa"], status: "open" });
+    });
   });
 
   it("variantToScreen moves a copy into a new screen after the source", () => {

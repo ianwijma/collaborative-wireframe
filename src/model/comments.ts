@@ -1,5 +1,5 @@
 import * as Y from "yjs";
-import { allIds, elementToPlain, getVariant, getVariantElements } from "./doc.js";
+import { allIds, effectiveMain, elementToPlain, getVariant, getVariantElements, parsePartContainer } from "./doc.js";
 import { newId } from "./ids.js";
 import { applyOps, type EditOp } from "./ops.js";
 import { rectOf } from "./rect.js";
@@ -148,6 +148,76 @@ export function idsInRegion(elements: PlainElement[], canvas: Canvas, region: Re
     }
   }
   return out;
+}
+
+/**
+ * D87: moves the comments of one container to another (a deleted variant -> the main variant). The region stays;
+ * `elementIds` are cleared, so they become area comments. Call it inside the transaction of the delete.
+ */
+export function moveComments(
+  doc: Y.Doc,
+  from: { screen: string; variant: string },
+  to: { screen: string; variant: string },
+  opts: { clearElements: boolean },
+): void {
+  for (const m of commentsMap(doc).values()) {
+    if (m.get("screen") !== from.screen || m.get("variant") !== from.variant) continue;
+    m.set("screen", to.screen);
+    m.set("variant", to.variant);
+    if (opts.clearElements) m.set("elementIds", []);
+  }
+}
+
+/** D87: sets every comment of a deleted screen (or part, `@part:<id>`) to resolved; they stay readable. Call it inside the transaction of the delete. */
+export function resolveComments(doc: Y.Doc, screen: string): void {
+  const now = Date.now();
+  for (const m of commentsMap(doc).values()) {
+    if (m.get("screen") !== screen || m.get("status") === "resolved") continue;
+    m.set("status", "resolved");
+    m.set("updatedAt", now);
+  }
+}
+
+/** The screen (or part, `@part:<id>`) a comment hangs on still exists. */
+export function commentHomeExists(doc: Y.Doc, screen: string): boolean {
+  const partId = parsePartContainer(screen);
+  if (partId !== undefined) return doc.getMap("parts").has(partId);
+  return doc.getMap("screens").has(screen);
+}
+
+/**
+ * D87 after a merge: a comment that is not resolved, whose screen or part is gone, is set to resolved; one whose variant is
+ * gone (concurrent pick/delete, or a comment made while the variant was deleted) moves to the screen's effective main as an
+ * area comment (region kept, `elementIds` cleared). Returns whether it changed anything.
+ */
+export function repairComments(doc: Y.Doc, origin: string): boolean {
+  const screens = doc.getMap<Y.Map<unknown>>("screens");
+  const todo: Array<{ m: YComment; main?: string }> = [];
+  for (const m of commentsMap(doc).values()) {
+    if (m.get("status") === "resolved") continue;
+    const screenId = String(m.get("screen"));
+    if (!commentHomeExists(doc, screenId)) {
+      todo.push({ m });
+      continue;
+    }
+    if (parsePartContainer(screenId) !== undefined || getVariant(doc, screenId, String(m.get("variant")))) continue;
+    const main = effectiveMain(screens.get(screenId)!);
+    todo.push(main === undefined ? { m } : { m, main });
+  }
+  if (todo.length === 0) return false;
+  doc.transact(() => {
+    const now = Date.now();
+    for (const { m, main } of todo) {
+      if (main === undefined) {
+        m.set("status", "resolved");
+        m.set("updatedAt", now);
+      } else {
+        m.set("variant", main);
+        m.set("elementIds", []);
+      }
+    }
+  }, origin);
+  return true;
 }
 
 export function commentExists(doc: Y.Doc, id: string): boolean {
@@ -351,7 +421,10 @@ export function reconcileSuggestions(doc: Y.Doc, origin: string): string[] {
 
 /** Resolved comments that got a human reply they have not seen: the server reopens them (a race with a resolve). */
 export function reopenCommentIds(doc: Y.Doc, ids: Iterable<string>, origin: string): void {
-  const todo = [...ids].map((id) => commentsMap(doc).get(id)).filter((m): m is YComment => !!m && m.get("status") === "resolved");
+  // a comment whose screen or part is gone stays resolved (a reply racing a delete)
+  const todo = [...ids]
+    .map((id) => commentsMap(doc).get(id))
+    .filter((m): m is YComment => !!m && m.get("status") === "resolved" && commentHomeExists(doc, String(m.get("screen"))));
   if (todo.length === 0) return;
   doc.transact(() => {
     for (const m of todo) {

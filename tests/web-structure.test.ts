@@ -5,10 +5,10 @@ import type { Element } from "../src/model/types";
 import { generateWf } from "../src/wf/generate";
 import { addElement, addPart, partWant, readView, wantOf } from "../web/src/model";
 import {
-  compareElements,
   containerExists,
   moveBefore,
   partUse,
+  toggleTick,
   usedOn,
   variantLetter,
   variantTitle,
@@ -43,24 +43,11 @@ describe("variant names", () => {
   });
 });
 
-describe("compareElements", () => {
-  it("finds added, removed and changed by id", () => {
-    const main = [el("a"), el("b"), el("c", { props: { label: "x", flags: [] } })];
-    const other = [el("a"), el("c", { props: { label: "y", flags: [] } }), el("d")];
-    expect(compareElements(main, other)).toEqual({ added: ["d"], removed: ["b"], changed: ["c"] });
-  });
-
-  it("a moved or resized element is changed, a re-ordered one is not", () => {
-    const main = [el("a"), el("b")];
-    const other = [el("a", { x: 5 }), el("b", { order: "zz" })];
-    expect(compareElements(main, other)).toEqual({ added: [], removed: [], changed: ["a"] });
-  });
-
-  it("flags and size count as props", () => {
-    const main = [el("a")];
-    expect(compareElements(main, [el("a", { props: { label: "a", flags: [".primary"] } })]).changed).toEqual(["a"]);
-    expect(compareElements(main, [el("a", { props: { label: "a", flags: [], size: 20 } })]).changed).toEqual(["a"]);
-    expect(compareElements(main, [el("a")])).toEqual({ added: [], removed: [], changed: [] });
+describe("toggleTick (D85)", () => {
+  it("keeps tick order: a new tick goes last, unticking removes it", () => {
+    expect(toggleTick(toggleTick([], "c"), "a")).toEqual(["c", "a"]);
+    expect(toggleTick(["c", "a"], "c")).toEqual(["a"]);
+    expect(toggleTick(["a"], "c")).toEqual(["a", "c"]);
   });
 });
 

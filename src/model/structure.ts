@@ -4,6 +4,7 @@ import { PART_TYPE } from "../catalog/catalog.js";
 import { canvasSize } from "../catalog/docking.js";
 import {
   PART_VARIANT,
+  partContainerId,
   effectiveMain,
   elementToPlain,
   getVariant,
@@ -17,6 +18,7 @@ import {
   writeCanvas,
   type YElement,
 } from "./doc.js";
+import { moveComments, resolveComments } from "./comments.js";
 import { newId } from "./ids.js";
 import { orderAbove, orderTop } from "./order.js";
 import type { Canvas, Element } from "./types.js";
@@ -213,11 +215,12 @@ export function duplicateScreen(doc: Y.Doc, id: string, origin: string): string 
   return newScreenId;
 }
 
-/** Throws if it is the last screen. */
+/** Throws if it is the last screen. Its comments are set to resolved and stay readable (D87). */
 export function deleteScreen(doc: Y.Doc, id: string, origin: string): void {
   doc.transact(() => {
     mustScreen(doc, id);
     if (screensMap(doc).size <= 1) throw new Error("cannot delete the last screen");
+    resolveComments(doc, id);
     screensMap(doc).delete(id);
   }, origin);
 }
@@ -305,12 +308,39 @@ function checkRemovable(doc: Y.Doc, screenId: string, variantId: string): void {
   if (effectiveMain(screen) === variantId) throw new Error("cannot remove the main variant (promote another one first)");
 }
 
-/** Throws for the main variant or the last variant. */
+/** Throws for the main variant or the last variant. Its comments move to the main variant as area comments (D87). */
 export function deleteVariant(doc: Y.Doc, screenId: string, variantId: string, origin: string): void {
   doc.transact(() => {
     checkRemovable(doc, screenId, variantId);
-    variantsOf(mustScreen(doc, screenId)).delete(variantId);
+    const screen = mustScreen(doc, screenId);
+    moveComments(doc, { screen: screenId, variant: variantId }, { screen: screenId, variant: effectiveMain(screen)! }, { clearElements: true });
+    variantsOf(screen).delete(variantId);
   }, origin);
+}
+
+/**
+ * D85 "Pick": the first of `variantIds` becomes main, the others in the list stay, every other variant of the screen is
+ * deleted (its comments move to the new main, D87). One transaction. Throws on an empty list or an unknown id.
+ * Returns the ids of the deleted variants.
+ */
+export function pickVariants(doc: Y.Doc, screenId: string, variantIds: readonly string[], origin: string): string[] {
+  const deleted: string[] = [];
+  doc.transact(() => {
+    const screen = mustScreen(doc, screenId);
+    if (variantIds.length === 0) throw new Error("pick at least one variant");
+    for (const id of variantIds) mustVariant(doc, screenId, id);
+    const keep = new Set(variantIds);
+    const main = variantIds[0]!;
+    screen.set("main", main);
+    const variants = variantsOf(screen);
+    for (const id of [...variants.keys()]) {
+      if (keep.has(id)) continue;
+      moveComments(doc, { screen: screenId, variant: id }, { screen: screenId, variant: main }, { clearElements: true });
+      variants.delete(id);
+      deleted.push(id);
+    }
+  }, origin);
+  return deleted;
 }
 
 /**
@@ -340,6 +370,8 @@ export function variantToScreen(doc: Y.Doc, screenId: string, variantId: string,
     copy.set("copyOf", `${screenId}/${variantId}`);
     copy.set("createdAt", v.get("createdAt") ?? Date.now());
     copyContainer(v, copy);
+    // its comments go with it to the new screen (same variant id, anchors kept)
+    moveComments(doc, { screen: screenId, variant: variantId }, { screen: newScreenId, variant: variantId }, { clearElements: false });
     variantsOf(src).delete(variantId);
   }, origin);
   return newScreenId;
@@ -374,10 +406,11 @@ export function renamePart(doc: Y.Doc, partId: string, name: string, origin: str
   doc.transact(() => mustPart(doc, partId).set("name", name), origin);
 }
 
-/** Removes the part and every instance of it, in every variant, in the same transaction. */
+/** Removes the part and every instance of it, in every variant, in the same transaction. Its comments are set to resolved (D87). */
 export function deletePart(doc: Y.Doc, partId: string, origin: string): void {
   doc.transact(() => {
     mustPart(doc, partId);
+    resolveComments(doc, partContainerId(partId));
     for (const screen of screensMap(doc).values()) {
       for (const variant of variantsOf(screen).values()) {
         const elements = getVariantElements(variant);

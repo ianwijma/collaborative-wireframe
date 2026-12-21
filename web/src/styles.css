@@ -1642,25 +1642,6 @@ p.muted,
   color: var(--muted);
 }
 
-.outline {
-  position: absolute;
-  pointer-events: none;
-  border: 2px solid;
-}
-
-.outline.added {
-  border-color: var(--ok);
-}
-
-.outline.changed {
-  border-color: #ea580c;
-}
-
-.outline.removed {
-  border-color: var(--bad);
-  border-style: dashed;
-}
-
 /* variants (wireframe 03) */
 
 .variants {
@@ -1740,33 +1721,98 @@ p.muted,
   gap: 8px;
 }
 
-.legend {
+.var-tick {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.var-tick input {
+  width: 28px;
+  height: 28px;
+  flex: none;
   margin: 0;
+}
+
+.variants .pick {
+  width: auto;
+  min-width: 120px;
+}
+
+.compare {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.compare-pick {
   display: flex;
   flex-wrap: wrap;
+  gap: 12px;
+}
+
+.compare-pick label {
+  display: flex;
   align-items: center;
   gap: 6px;
-  color: var(--muted);
-  font-size: 0.8125rem;
 }
 
-.legend .key {
-  width: 14px;
-  height: 14px;
-  border: 2px solid;
+.compare-pick select {
+  min-height: 44px;
 }
 
-.legend .key.added {
-  border-color: var(--ok);
+.compare-art {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
 }
 
-.legend .key.changed {
-  border-color: #ea580c;
+.compare-side {
+  margin: 0;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
-.legend .key.removed {
-  border-color: var(--bad);
-  border-style: dashed;
+.compare-side figcaption {
+  font-weight: 600;
+}
+
+/* switcher row menu (D90) */
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.switch-row .menu-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.switch-more {
+  flex: none;
+  width: 44px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  font-size: 1.25rem;
+  cursor: pointer;
+}
+
+.switch-more:hover {
+  background: var(--canvas-bg);
+}
+
+.switch-sub {
+  padding: 4px 4px 8px 12px;
 }
 
 /* parts */
