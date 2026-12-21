@@ -1,0 +1,28 @@
+# Desktop 5 (new): the one menu. Timeline, Variants, read-only .wf, Share public link (replaces the QR card), undo.
+1280x800
+ico 8 6 44 42 menu
+sel 52 6 232 42 Chats - 1 of 3
+chip 244 10 394 38 Claude working .f .orange
+btn 404 8 474 40 Undo .s
+btn 482 8 602 40 Undo Claude .s
+btn 610 8 680 40 Redo .s
+l 0 48 1280 48
+
+l 72 48 72 800
+ico 20 62 52 94 plus
+n 10 98 Elements .11
+ico 20 134 52 166 edit
+n 13 170 Comment .11
+ico 20 206 52 238 mail
+n 13 242 Threads .11
+
+b 80 56 1272 792 .d
+b 476 68 876 784 .r8
+h 496 80 Messages
+search 496 120 856 160 Search
+list 496 172 856 330 Ana | Team | Bob
+in 496 700 776 744 Message
+btn 784 700 856 744 Send
+
+dim 40
+menu 8 52 268 262 Timeline | Variants | View \.wf | Export (SVG, PNG, .wf) | Share public link

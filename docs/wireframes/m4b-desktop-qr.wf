@@ -1,0 +1,13 @@
+# Desktop side of D31: Share > Open on phone shows a QR card. Default stays local only
+480x330
+t 16 14 Collab Wireframe .b
+btn 372 6 464 38 Share .s
+l 0 48 480 48
+b 16 60 464 316 .r8
+h 32 72 Open on phone
+i 32 116 182 266 QR
+n 32 276 192.168.1.20:5173/?t=7f3k9
+radio 202 116 448 144 Local only (default)
+radio 202 152 448 180 LAN (same Wi-Fi) .on
+radio 202 188 448 216 Tailscale
+n 202 232 Link has a token. Keep private.

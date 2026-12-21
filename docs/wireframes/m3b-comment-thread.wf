@@ -1,0 +1,36 @@
+# Phone m3b: tap a pin, the thread opens as a bottom sheet. Status, replies, reply box
+phone
+status
+ico 8 52 48 88 menu
+sel 56 52 236 88 Chats - 1 of 3
+chip 244 56 374 84 Claude working .f .orange
+
+b 8 100 382 764 .d
+b 36 112 354 752 .r8
+h 52 122 Messages
+search 48 162 342 200 Search
+list 48 212 342 368 Ana | Team | Bob
+b 52 384 230 420 .r8
+t 62 394 Is the build ready? .13
+b 150 430 336 466 .r8 .f
+t 160 440 Yes .13
+
+# selected region + pin 1
+b 44 116 346 154 .d .orange
+o 8 120 36 148 1 .f .orange
+b 44 158 346 204 .d .green
+o 8 160 36 188 2 .f .green
+
+dim 40
+sheet Thread 1
+seg 16 548 374 580 Open | *Working | Done
+t 16 590 Rename header to Chats .b
+n 16 610 Ian - 2 min ago
+b 16 632 374 668 .r8
+t 26 642 Claude: renaming the header .12
+b 16 676 374 712 .r8
+t 26 686 Ian: also make it bold .12
+b 16 720 374 756 .r8
+t 26 730 Claude: done, bold added .12
+in 16 772 304 816 Reply...
+btn 312 772 374 816 Send

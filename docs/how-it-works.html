@@ -1,0 +1,643 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>How Collaborative Wireframe works</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Lexend:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #fbfaf7;
+  --surface: #ffffff;
+  --text: #1d1d1f;
+  --muted: #55555d;
+  --line: #d6d3cb;
+  --human: #1f5fd1;
+  --llm: #b4501a;
+  --iw: #2a7a4b;
+  --warn: #a3262a;
+  --note: #eef3fd;
+  --note-llm: #fdf1e9;
+  --note-warn: #fcecec;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141416;
+    --surface: #1f1f24;
+    --text: #f1f0ec;
+    --muted: #b0afb8;
+    --line: #3b3b44;
+    --human: #8ab4ff;
+    --llm: #ffa772;
+    --iw: #74d39b;
+    --warn: #ff8a8d;
+    --note: #1b2433;
+    --note-llm: #2c2119;
+    --note-warn: #2e1c1d;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 72px; scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Lexend", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 17px;
+  line-height: 1.65;
+  letter-spacing: 0.01em;
+  overflow-x: hidden;
+}
+.wrap { max-width: 640px; margin: 0 auto; padding: 0 16px 64px; }
+
+/* sticky mini table of contents */
+.toc {
+  position: sticky; top: 0; z-index: 10;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  display: flex; gap: 8px;
+  padding: 8px 16px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.toc::-webkit-scrollbar { display: none; }
+.toc a {
+  flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 44px; min-width: 44px; padding: 0 14px;
+  border: 1px solid var(--line); border-radius: 22px;
+  background: var(--surface);
+  color: var(--text); text-decoration: none;
+  font-size: 15px; font-weight: 600;
+}
+.toc a[aria-current="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
+.toc a:focus-visible, .wrap a:focus-visible { outline: 3px solid var(--human); outline-offset: 2px; }
+
+header.hero { padding: 28px 0 8px; }
+h1 { font-size: 28px; line-height: 1.25; margin: 0 0 8px; }
+.lead { color: var(--muted); margin: 0 0 16px; }
+
+section { padding-top: 28px; }
+h2 { font-size: 22px; line-height: 1.3; margin: 0 0 12px; display: flex; gap: 12px; align-items: center; }
+h2 .n {
+  flex: none; width: 40px; height: 40px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--text); color: var(--bg); font-size: 18px;
+}
+h3 { font-size: 17px; margin: 24px 0 8px; }
+p { margin: 8px 0; }
+code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px; padding: 1px 6px;
+  overflow-wrap: anywhere;
+}
+
+/* numbered steps */
+ol.steps { list-style: none; counter-reset: s; margin: 8px 0 16px; padding: 0; }
+ol.steps > li {
+  counter-increment: s; position: relative;
+  padding: 6px 0 10px 48px; min-height: 44px;
+  overflow-wrap: anywhere;
+}
+ol.steps > li::before {
+  content: counter(s);
+  position: absolute; left: 0; top: 6px;
+  width: 34px; height: 34px; border-radius: 50%;
+  display: grid; place-items: center;
+  border: 2px solid var(--text); font-weight: 600; font-size: 15px;
+  background: var(--surface);
+}
+ol.steps > li:not(:last-child)::after {
+  content: ""; position: absolute; left: 16px; top: 42px; bottom: -2px;
+  border-left: 2px dotted var(--line);
+}
+
+/* diagrams */
+figure.diagram {
+  margin: 12px 0 16px; padding: 8px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+}
+figure.diagram svg { display: block; width: 100%; height: auto; max-width: 420px; margin: 0 auto; }
+figcaption { color: var(--muted); font-size: 14px; text-align: center; padding-top: 4px; }
+svg .b { fill: var(--surface); stroke: var(--text); stroke-width: 1.8; }
+svg .b.h { stroke: var(--human); }
+svg .b.l { stroke: var(--llm); }
+svg .b.i { stroke: var(--iw); }
+svg .b.big { fill: none; stroke-dasharray: 6 5; stroke: var(--muted); }
+svg .t { fill: var(--text); font: 600 14px "Lexend", system-ui, sans-serif; text-anchor: middle; }
+svg .s { fill: var(--muted); font: 400 12.5px "Lexend", system-ui, sans-serif; text-anchor: middle; }
+svg .s.start { text-anchor: start; }
+svg .s.end { text-anchor: end; }
+svg .t.left { text-anchor: start; }
+svg .ln { fill: none; stroke: var(--text); stroke-width: 2; marker-end: url(#arr); }
+svg .ln.both { marker-start: url(#arr); }
+svg .ln.dash { stroke-dasharray: 5 4; stroke: var(--muted); }
+svg .ln.no { marker-end: none; }
+#arr path { fill: var(--text); }
+
+/* tables */
+table { width: 100%; border-collapse: collapse; margin: 8px 0 16px; font-size: 15px; table-layout: fixed; }
+th, td { text-align: left; vertical-align: top; padding: 8px 8px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+th { font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.tw { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 0 6px; margin: 8px 0 16px; }
+.tw table { margin: 0; }
+.tw tr:last-child td { border-bottom: 0; }
+
+/* callouts */
+.call { border-radius: 12px; padding: 12px 14px 12px 16px; margin: 12px 0; border-left: 6px solid var(--human); background: var(--note); }
+.call.llm { border-left-color: var(--llm); background: var(--note-llm); }
+.call.warn { border-left-color: var(--warn); background: var(--note-warn); }
+.call strong { display: block; }
+.call p { margin: 4px 0 0; }
+
+/* legend */
+.legend { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }
+.legend li { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; border-radius: 18px; background: var(--surface); border: 1px solid var(--line); font-size: 14px; }
+.legend i { width: 14px; height: 14px; border-radius: 4px; border: 3px solid; display: inline-block; }
+
+/* roadmap */
+ol.road { list-style: none; margin: 8px 0; padding: 0; }
+ol.road li { position: relative; padding: 0 0 18px 64px; min-height: 52px; overflow-wrap: anywhere; }
+ol.road li::before {
+  content: attr(data-m);
+  position: absolute; left: 0; top: 0; width: 48px; height: 44px; border-radius: 12px;
+  display: grid; place-items: center; font-weight: 600;
+  background: var(--text); color: var(--bg);
+}
+ol.road li:not(:last-child)::after { content: ""; position: absolute; left: 23px; top: 48px; bottom: 2px; border-left: 2px dotted var(--line); }
+ol.road b { display: block; }
+ol.road span { color: var(--muted); font-size: 15px; }
+
+footer { margin-top: 40px; color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z"/>
+    </marker>
+  </defs>
+</svg>
+
+<nav class="toc" aria-label="Sections">
+  <a href="#s1">1 Big</a>
+  <a href="#s2">2 Start</a>
+  <a href="#s3">3 Model</a>
+  <a href="#s4">4 Human</a>
+  <a href="#s5">5 LLM</a>
+  <a href="#s6">6 Comments</a>
+  <a href="#s7">7 Vision</a>
+  <a href="#s8">8 Screens</a>
+  <a href="#s9">9 Undo</a>
+  <a href="#s10">10 Storage</a>
+  <a href="#s11">11 Plan</a>
+</nav>
+
+<main class="wrap">
+<header class="hero">
+  <h1>How Collaborative Wireframe works</h1>
+  <p class="lead">A human and an LLM edit one wireframe, live. Short steps, one idea each. Based on spec v1 and the decisions list.</p>
+  <ul class="legend" aria-label="Colour legend">
+    <li><i style="border-color:var(--human)"></i>Human / browser</li>
+    <li><i style="border-color:var(--llm)"></i>LLM / chat app</li>
+    <li><i style="border-color:var(--iw)"></i>Renderer (IW)</li>
+  </ul>
+</header>
+
+<!-- 1 -->
+<section id="s1" tabindex="-1">
+  <h2><span class="n">1</span>Big picture</h2>
+  <figure class="diagram">
+    <svg viewBox="0 0 340 350" role="img" aria-label="Chat app and browser both talk to the cw local server. The server sends .wf text to Instant Wireframe and gets an image back.">
+      <rect class="b l" x="10" y="10" width="150" height="54" rx="10"/>
+      <text class="t" x="85" y="34">Chat app</text><text class="s" x="85" y="52">the LLM</text>
+      <rect class="b h" x="180" y="10" width="150" height="54" rx="10"/>
+      <text class="t" x="255" y="34">Browser</text><text class="s" x="255" y="52">the people</text>
+
+      <path class="ln both" d="M85 64 V110"/><text class="s start" x="95" y="92">MCP</text>
+      <path class="ln both" d="M255 64 V110"/><text class="s start" x="263" y="92">live sync</text>
+
+      <rect class="b big" x="10" y="110" width="320" height="140" rx="14"/>
+      <text class="t left" x="22" y="130">cw: local server</text>
+      <rect class="b" x="24" y="142" width="134" height="40" rx="8"/><text class="t" x="91" y="167">Yjs model</text>
+      <rect class="b" x="182" y="142" width="134" height="40" rx="8"/><text class="t" x="249" y="167">Converter</text>
+      <rect class="b" x="24" y="194" width="134" height="40" rx="8"/><text class="t" x="91" y="219">MCP tools</text>
+      <rect class="b" x="182" y="194" width="134" height="40" rx="8"/><text class="t" x="249" y="219">Storage</text>
+
+      <path class="ln" d="M120 250 V290"/><text class="s end" x="112" y="274">.wf text</text>
+      <path class="ln" d="M220 290 V250"/><text class="s start" x="228" y="274">image</text>
+
+      <rect class="b i" x="10" y="290" width="320" height="50" rx="10"/>
+      <text class="t" x="170" y="312">Instant Wireframe v0.2.0</text>
+      <text class="s" x="170" y="330">renderer only: text in, image out</text>
+    </svg>
+    <figcaption>Everything runs on your machine.</figcaption>
+  </figure>
+  <ol class="steps">
+    <li>You chat with an LLM in <b>your own chat app</b>.</li>
+    <li>The LLM talks to <code>cw</code> over <b>MCP</b>.</li>
+    <li><code>cw</code> is one small local server.</li>
+    <li>The <b>browser</b> shows the canvas and connects to the same server.</li>
+    <li><b>Yjs</b> keeps the wireframe model in sync: tabs and LLM see the same thing, live.</li>
+    <li><b>IW</b> only draws. It gets <code>.wf</code> text and returns an image.</li>
+  </ol>
+  <div class="call"><strong>Rule 1: no chat in the app</strong><p>You talk to the LLM with area comments. Your chat app drives the LLM.</p></div>
+  <div class="call llm"><strong>Rule 2: human edits win</strong><p>The LLM never reverts or blocks your edit. It can only suggest.</p></div>
+</section>
+
+<!-- 2 -->
+<section id="s2" tabindex="-1">
+  <h2><span class="n">2</span>Starting</h2>
+  <figure class="diagram">
+    <svg viewBox="0 0 340 295" role="img" aria-label="Chat app 1 writes the host file and hosts the server. Chat app 2 reads the file and joins. The browser opens the server.">
+      <rect class="b l" x="10" y="10" width="140" height="50" rx="10"/>
+      <text class="t" x="80" y="32">Chat app 1</text><text class="s" x="80" y="50">first: host</text>
+      <rect class="b l" x="190" y="10" width="140" height="50" rx="10"/>
+      <text class="t" x="260" y="32">Chat app 2</text><text class="s" x="260" y="50">joins later</text>
+      <path class="ln" d="M80 60 L130 100"/><text class="s end" x="62" y="88">writes</text>
+      <path class="ln" d="M260 60 L210 100"/><text class="s start" x="268" y="88">reads</text>
+      <rect class="b" x="85" y="100" width="170" height="46" rx="8"/>
+      <text class="t" x="170" y="122">~/.cw/host.json</text><text class="s" x="170" y="138">port, token, pid</text>
+      <path class="ln" d="M170 146 V180"/>
+      <rect class="b" x="85" y="180" width="170" height="40" rx="8"/>
+      <text class="t" x="170" y="205">cw server</text>
+      <path class="ln" d="M170 220 V245"/>
+      <rect class="b h" x="85" y="245" width="170" height="40" rx="8"/>
+      <text class="t" x="170" y="270">Browser tab</text>
+    </svg>
+  </figure>
+  <ol class="steps">
+    <li>Add <code>cw</code> once to your chat app's MCP config.</li>
+    <li>The chat app starts <code>cw mcp</code>.</li>
+    <li>The LLM calls <code>open_canvas</code>.</li>
+    <li><code>cw</code> starts a server on all interfaces, port <code>7357</code> (the next free one if taken), with a random token.</li>
+    <li>Your browser opens the link.</li>
+    <li>A second chat app reads <code>host.json</code> and <b>joins</b> the same server.</li>
+    <li>If the host chat app quits, it <b>hands over</b> to another one. None left: the server stops. Nothing is lost, it is saved.</li>
+  </ol>
+
+  <h3>Open it on your phone</h3>
+  <div class="tw"><table>
+    <tr><th style="width:38%">Access</th><th>How</th></tr>
+    <tr><td>This computer, Wi-Fi, Tailscale</td><td>works out of the box, no flags</td></tr>
+    <tr><td>Anyone with the link</td><td>"Share public link" (Tailscale Funnel)</td></tr>
+  </table></div>
+  <ol class="steps">
+    <li>The server is open on all interfaces, port <code>7357</code>. Change it with <code>--port</code>.</li>
+    <li>The app shows a <b>QR code</b>.</li>
+    <li>Scan it with your phone.</li>
+    <li>The <b>token</b> is in every link and is always needed. No token, no access.</li>
+  </ol>
+  <h3>Share a public link</h3>
+  <ol class="steps">
+    <li>Tap <b>Share public link</b>. It needs Tailscale, installed and logged in. If not, you get a hint.</li>
+    <li>A temporary Tailscale Funnel starts. You get a public link with the token.</li>
+    <li>It stops after <b>60 min</b>. Any activity resets the timer.</li>
+    <li>Tap <b>Stop</b> any time.</li>
+  </ol>
+  <div class="call warn"><strong>Handover stops it</strong><p>If the host chat app hands over to another one, the public link stops. The app says "public link stopped". Start a new one.</p></div>
+</section>
+
+<!-- 3 -->
+<section id="s3" tabindex="-1">
+  <h2><span class="n">3</span>Element model to canvas</h2>
+  <figure class="diagram">
+    <svg viewBox="0 0 340 335" role="img" aria-label="Element model is turned into .wf text by our generator, rendered by IW to SVG, and drawn on the canvas.">
+      <rect class="b h" x="40" y="10" width="260" height="50" rx="10"/>
+      <text class="t" x="170" y="33">Element model</text><text class="s" x="170" y="50">Yjs maps: id, type, x, y</text>
+      <path class="ln" d="M170 60 V100"/><text class="s start" x="182" y="85">generate</text>
+      <rect class="b" x="40" y="100" width="260" height="50" rx="10"/>
+      <text class="t" x="170" y="123">.wf text</text><text class="s" x="170" y="140">plain text, no ids in it</text>
+      <path class="ln" d="M170 150 V190"/><text class="s start" x="182" y="175">render</text>
+      <rect class="b i" x="40" y="190" width="260" height="50" rx="10"/>
+      <text class="t" x="170" y="213">Instant Wireframe</text><text class="s" x="170" y="230">render_svg, about 0.2 ms</text>
+      <path class="ln" d="M170 240 V280"/><text class="s start" x="182" y="265">draw</text>
+      <rect class="b h" x="40" y="280" width="260" height="50" rx="10"/>
+      <text class="t" x="170" y="303">Canvas</text><text class="s" x="170" y="320">SVG + our selection layer</text>
+    </svg>
+  </figure>
+  <ol class="steps">
+    <li>Every element is <b>data</b>: <code>id</code>, <code>type</code>, position, props.</li>
+    <li>The model is the source of truth. Not the text.</li>
+    <li>Our <b>generator</b> writes plain <code>.wf</code> text from it. Same input, same text.</li>
+    <li>IW turns the text into an SVG picture.</li>
+    <li>The canvas shows that SVG. We draw selection boxes on top, from the model.</li>
+    <li>This runs again after every model change.</li>
+  </ol>
+  <h3>What you can place</h3>
+  <div class="tw"><table>
+    <tr><th style="width:34%">Group</th><th>Examples</th></tr>
+    <tr><td>Boxes</td><td><code>btn</code> <code>in</code> <code>card</code> <code>list</code> <code>img</code>...</td></tr>
+    <tr><td>Text</td><td><code>t</code> <code>n</code> <code>h</code></td></tr>
+    <tr><td>Bars</td><td><code>status</code> <code>nav</code> <code>tabs</code> <code>kbd</code></td></tr>
+    <tr><td>Overlays</td><td><code>sheet</code> <code>modal</code> <code>toast</code> <code>dim</code> <code>blur</code></td></tr>
+  </table></div>
+  <p>No freehand drawing. Every element has explicit coordinates.</p>
+  <h3>Desktop layout</h3>
+  <ol class="steps">
+    <li>A <b>slim top bar</b>: menu, screen switcher, the Claude chip, then Undo, Undo Claude and Redo.</li>
+    <li>An <b>icon rail</b> on the left: Elements, Comment, Threads. The open one is highlighted.</li>
+    <li>One <b>menu</b> holds the rest: timeline, variants, screens, share, the <code>.wf</code> drawer.</li>
+    <li>The canvas fills the rest. A small floating bar edits the selected element.</li>
+  </ol>
+</section>
+
+<!-- 4 -->
+<section id="s4" tabindex="-1">
+  <h2><span class="n">4</span>Human edits</h2>
+  <ol class="steps">
+    <li>Pick an element in the <b>elements panel</b>. It lands on the canvas with a default size and label.</li>
+    <li><b>Tap or click</b> an element to select it. The top one under your finger wins.</li>
+    <li><b>Drag</b> to move. You see a local preview while dragging.</li>
+    <li>On release, the new position is <b>written once</b>.</li>
+    <li>Use the handles to <b>resize</b>. Double-click to edit the label.</li>
+    <li>Everyone sees it live: other tabs and the LLM.</li>
+  </ol>
+  <div class="tw"><table>
+    <tr><th style="width:36%">Action</th><th>Model change</th></tr>
+    <tr><td>Add</td><td>new element, new id</td></tr>
+    <tr><td>Move / resize</td><td>set x, y, w, h</td></tr>
+    <tr><td>Label</td><td>set label</td></tr>
+    <tr><td>Flag / colour</td><td>add or remove flag</td></tr>
+    <tr><td>Delete</td><td>remove element</td></tr>
+    <tr><td>Duplicate</td><td>copy, new id</td></tr>
+    <tr><td>Layer</td><td>change paint order</td></tr>
+  </table></div>
+  <div class="call"><strong>One gesture = one change</strong><p>No half-done text ever exists. Every element is always valid.</p></div>
+  <div class="call llm"><strong>Human edits always win</strong><p>If the LLM tries to change something you edited after its last read, the server rejects that change. The LLM must look again.</p></div>
+</section>
+
+<!-- 5 -->
+<section id="s5" tabindex="-1">
+  <h2><span class="n">5</span>LLM edits</h2>
+  <figure class="diagram">
+    <svg viewBox="0 0 340 410" role="img" aria-label="The LLM reads the canvas, then edits with edit_elements or write_wf. Write_wf is parsed and matched. A check rejects the change on any problem, otherwise it is applied.">
+      <rect class="b l" x="60" y="10" width="220" height="44" rx="10"/>
+      <text class="t" x="170" y="31">LLM reads canvas</text><text class="s" x="170" y="47">gets a base number</text>
+      <path class="ln" d="M130 54 L85 90"/><path class="ln" d="M210 54 L255 90"/>
+      <rect class="b l" x="10" y="90" width="150" height="50" rx="10"/>
+      <text class="t" x="85" y="112">edit_elements</text><text class="s" x="85" y="130">small, by id</text>
+      <rect class="b l" x="180" y="90" width="150" height="50" rx="10"/>
+      <text class="t" x="255" y="112">write_wf</text><text class="s" x="255" y="130">big, full text</text>
+      <path class="ln" d="M255 140 V170"/>
+      <rect class="b" x="180" y="170" width="150" height="50" rx="10"/>
+      <text class="t" x="255" y="192">Parse + match</text><text class="s" x="255" y="210">type, position, label</text>
+      <path class="ln" d="M85 140 V250"/><path class="ln" d="M255 220 V250"/>
+      <rect class="b i" x="20" y="250" width="300" height="56" rx="10"/>
+      <text class="t" x="170" y="273">Check</text>
+      <text class="s" x="170" y="292">any diagnostic? human edit after base?</text>
+      <path class="ln" d="M120 306 L85 350"/><text class="s end" x="76" y="333">problem</text>
+      <path class="ln" d="M220 306 L255 350"/><text class="s start" x="264" y="333">clear</text>
+      <rect class="b" x="10" y="350" width="150" height="48" rx="10" style="stroke:var(--warn)"/>
+      <text class="t" x="85" y="372">Rejected</text><text class="s" x="85" y="389">LLM fixes, retries</text>
+      <rect class="b i" x="180" y="350" width="150" height="48" rx="10"/>
+      <text class="t" x="255" y="372">Applied</text><text class="s" x="255" y="389">one Yjs change</text>
+    </svg>
+  </figure>
+
+  <h3>Two ways to edit</h3>
+  <div class="tw"><table>
+    <tr><th style="width:36%">Tool</th><th>Use</th></tr>
+    <tr><td><code>edit_elements</code></td><td>small change: add, update, delete, reorder, by element id</td></tr>
+    <tr><td><code>write_wf</code></td><td>big change: the full <code>.wf</code> text of one screen</td></tr>
+  </table></div>
+
+  <h3>What happens to a <code>write_wf</code></h3>
+  <ol class="steps">
+    <li>The LLM sends the whole <code>.wf</code> text.</li>
+    <li>Our <b>parser</b> turns it into elements.</li>
+    <li>Each one is <b>matched</b> to an existing element, in this order:
+      <br>1. same type, label and position
+      <br>2. same type and label (moved)
+      <br>3. same type and position (new label)</li>
+    <li>No match: it is <b>new</b>. Old one not matched: it is <b>deleted</b>.</li>
+    <li>IW v0.2.0 <code>check()</code> runs on the text. <b>Any</b> diagnostic (overlap, outside, text-overflow, hidden, warning) rejects the whole write (D53).</li>
+    <li>The LLM reads the diagnostics, fixes the text and <b>retries</b>.</li>
+    <li>All clear: applied as one change. All or nothing.</li>
+  </ol>
+  <div class="call warn"><strong>Stale edits are rejected</strong><p>Every edit carries <code>base</code>. If you changed that element after <code>base</code>, the op is rejected and the LLM sees your version.</p></div>
+</section>
+
+<!-- 6 -->
+<section id="s6" tabindex="-1">
+  <h2><span class="n">6</span>Area comments</h2>
+  <figure class="diagram">
+    <svg viewBox="0 0 340 185" role="img" aria-label="A thread goes open, working, done. A question sends it back to open. A follow-up reopens a done thread.">
+      <rect class="b h" x="10" y="55" width="90" height="54" rx="10"/>
+      <text class="t" x="55" y="79">open</text><text class="s" x="55" y="97">needs LLM</text>
+      <rect class="b l" x="125" y="55" width="90" height="54" rx="10"/>
+      <text class="t" x="170" y="79">working</text><text class="s" x="170" y="97">LLM busy</text>
+      <rect class="b i" x="240" y="55" width="90" height="54" rx="10"/>
+      <text class="t" x="285" y="79">done</text><text class="s" x="285" y="97">answered</text>
+      <path class="ln" d="M100 82 H125"/><path class="ln" d="M215 82 H240"/>
+      <path class="ln" d="M170 55 V30 H55 V53"/><text class="s" x="112" y="22">LLM asks a question</text>
+      <path class="ln" d="M285 109 V150 H55 V111"/><text class="s" x="170" y="172">follow-up reopens it</text>
+    </svg>
+  </figure>
+  <ol class="steps">
+    <li>You pick the comment tool and <b>drag a region</b>.</li>
+    <li>You type a request, like "make this a tab bar".</li>
+    <li>A thread opens: a dashed box with a number, and a card in the threads panel.</li>
+    <li>The LLM loops <code>wait_for_comments</code>. It waits up to about 50 s, then asks again.</li>
+    <li>It sets the thread to <b>working</b>. You see "LLM is working on this".</li>
+    <li>It reads just that area with <code>read_canvas</code>.</li>
+    <li>It <b>edits</b> directly, or posts a <b>suggestion</b> if it would change your work.</li>
+    <li>It replies and sets <b>done</b>. The thread stays visible.</li>
+  </ol>
+
+  <h3>Suggestions</h3>
+  <ol class="steps">
+    <li>A faded ghost shows on the canvas.</li>
+    <li>The card has <b>Apply</b> and <b>Dismiss</b>.</li>
+    <li>Apply: your click makes the change, with you as author.</li>
+    <li>If the element changed meanwhile, it becomes <b>stale</b>.</li>
+  </ol>
+
+  <h3>Good to know</h3>
+  <ul>
+    <li>Unclear request: the LLM asks, status goes back to open.</li>
+    <li>Your follow-up on a done thread reopens it.</li>
+    <li>All anchored elements deleted: thread is marked <b>orphaned</b>.</li>
+    <li>Threads survive a reload and a server restart.</li>
+  </ul>
+  <div class="call warn"><strong>Banner: "LLM not listening"</strong><p>The wait loop stopped (turn ended or chat closed). Say "check comments" in your chat.</p></div>
+</section>
+
+<!-- 7 -->
+<section id="s7" tabindex="-1">
+  <h2><span class="n">7</span>LLM vision</h2>
+  <ol class="steps">
+    <li>The LLM calls <code>read_canvas</code> with a <b>format</b> and a <b>scope</b>.</li>
+    <li>It gets back a view of the canvas.</li>
+    <li>It also gets the <code>base</code> number to use in its next edit.</li>
+    <li>Diagnostics come with an <code>elementId</code>, so it knows what is wrong where.</li>
+  </ol>
+  <h3>Format</h3>
+  <div class="tw"><table>
+    <tr><th style="width:24%">Format</th><th>Gives</th><th style="width:30%">Cost</th></tr>
+    <tr><td><code>wf</code></td><td>JSON: text, element list with ids, diagnostics</td><td>fewest tokens (default)</td></tr>
+    <tr><td><code>elements</code></td><td>same, without the text</td><td>even fewer</td></tr>
+    <tr><td><code>png</code></td><td>picture</td><td>image tokens</td></tr>
+    <tr><td><code>svg</code></td><td>SVG text</td><td>verbose</td></tr>
+  </table></div>
+  <h3>Scope</h3>
+  <div class="tw"><table>
+    <tr><th style="width:36%">Scope</th><th>Means</th></tr>
+    <tr><td><code>all</code></td><td>whole screen or variant</td></tr>
+    <tr><td><code>selection</code></td><td>what you selected</td></tr>
+    <tr><td><code>{comment: id}</code></td><td>the comment's region and elements</td></tr>
+  </table></div>
+  <p>PNG is made on the server. No open browser tab needed.</p>
+</section>
+
+<!-- 8 -->
+<section id="s8" tabindex="-1">
+  <h2><span class="n">8</span>Screens, variants, parts</h2>
+  <figure class="diagram">
+    <svg viewBox="0 0 340 270" role="img" aria-label="Screen Home has variants main, A and B. Screen Settings has variant main. A shared part is used by both screens.">
+      <rect class="b h" x="10" y="10" width="150" height="38" rx="10"/><text class="t" x="85" y="34">Screen: Home</text>
+      <rect class="b h" x="180" y="10" width="150" height="38" rx="10"/><text class="t" x="255" y="34">Screen: Settings</text>
+      <rect class="b" x="10" y="72" width="100" height="34" rx="8"/><text class="t" x="60" y="94">main</text>
+      <path class="ln no" d="M85 48 V72"/>
+      <rect class="b" x="60" y="122" width="100" height="34" rx="8"/><text class="t" x="110" y="144">variant A</text>
+      <rect class="b" x="60" y="168" width="100" height="34" rx="8"/><text class="t" x="110" y="190">variant B</text>
+      <path class="ln" d="M30 106 V139 H60"/><path class="ln" d="M30 139 V185 H60"/>
+      <rect class="b" x="180" y="72" width="100" height="34" rx="8"/><text class="t" x="230" y="94">main</text>
+      <path class="ln no" d="M255 48 V72"/>
+      <rect class="b big" x="150" y="226" width="180" height="38" rx="10"/><text class="t" x="240" y="250">Shared part: tab bar</text>
+      <path class="ln dash" d="M240 226 V106"/>
+      <path class="ln dash" d="M200 226 L160 196"/>
+    </svg>
+    <figcaption>A variant is a full copy. Dashed: the part is used twice.</figcaption>
+  </figure>
+  <h3>Screens</h3>
+  <ol class="steps">
+    <li><b>Board view</b>: all screens side by side.</li>
+    <li><b>Screen view</b>: one big screen to edit.</li>
+    <li>Add, rename, reorder, duplicate, delete.</li>
+  </ol>
+  <h3>Variants</h3>
+  <ol class="steps">
+    <li>Make a variant from any variant. It is a <b>full copy</b>.</li>
+    <li>Element ids stay the same, so compare can match them.</li>
+    <li><b>Compare</b> shows them side by side.</li>
+    <li><b>Make main</b> promotes one.</li>
+    <li>LLM: "give me 3 options" makes 3 variants.</li>
+  </ol>
+  <h3>Shared parts</h3>
+  <ol class="steps">
+    <li>A header or tab bar is stored <b>once</b>.</li>
+    <li>Screens place it where they want.</li>
+    <li>The generator <b>inlines</b> it into each screen's <code>.wf</code>.</li>
+    <li>It opens in its own canvas. Edit once, all screens update.</li>
+  </ol>
+</section>
+
+<!-- 9 -->
+<section id="s9" tabindex="-1">
+  <h2><span class="n">9</span>Undo and history</h2>
+  <div class="tw"><table>
+    <tr><th style="width:30%">Who</th><th>Undo does</th></tr>
+    <tr><td>You (<code>Ctrl+Z</code>)</td><td>only your own changes</td></tr>
+    <tr><td>Top bar: <b>Undo</b>, <b>Redo</b></td><td>your own changes</td></tr>
+    <tr><td>Top bar: <b>Undo Claude</b></td><td>the LLM's last change</td></tr>
+    <tr><td>LLM <code>undo</code></td><td>only its own changes</td></tr>
+  </table></div>
+  <h3>Timeline</h3>
+  <ol class="steps">
+    <li>Changes are grouped in entries.</li>
+    <li>One author, within 2 s: one entry.</li>
+    <li>Each LLM tool call: one entry, with a summary.</li>
+  </ol>
+  <h3>Checkpoints and restore</h3>
+  <ol class="steps">
+    <li>A checkpoint is a saved full state.</li>
+    <li>Made by <b>you</b> (button), by the <b>LLM</b>, or <b>automatically</b>: before each LLM edit and every 10 min.</li>
+    <li>Preview a checkpoint. It is read-only.</li>
+    <li><b>Restore</b> applies the old state as a <b>new change</b>, matched by element id. Nothing is erased.</li>
+    <li>You restore directly. An LLM restore is only a <b>suggestion</b>.</li>
+  </ol>
+  <div class="call"><strong>Note</strong><p>Very old entries can become "not undoable" after the history is compacted.</p></div>
+</section>
+
+<!-- 10 -->
+<section id="s10" tabindex="-1">
+  <h2><span class="n">10</span>Storage</h2>
+  <figure class="diagram">
+    <svg viewBox="0 0 340 185" role="img" aria-label="The live document is saved to a SQLite database and to readable .wf mirror files.">
+      <rect class="b h" x="80" y="10" width="180" height="46" rx="10"/>
+      <text class="t" x="170" y="31">Live document</text><text class="s" x="170" y="48">in server memory</text>
+      <path class="ln" d="M140 56 L85 110"/><text class="s end" x="104" y="76">history</text>
+      <path class="ln" d="M200 56 L255 110"/><text class="s start" x="234" y="76">readable</text>
+      <rect class="b" x="10" y="110" width="150" height="58" rx="10"/>
+      <text class="t" x="85" y="134">SQLite</text><text class="s" x="85" y="152">~/.cw/cw.db</text>
+      <rect class="b" x="180" y="110" width="150" height="58" rx="10"/>
+      <text class="t" x="255" y="134">.wf files</text><text class="s" x="255" y="152">one per screen</text>
+    </svg>
+  </figure>
+  <div class="tw"><table>
+    <tr><th style="width:34%">In SQLite</th><th>What</th></tr>
+    <tr><td>updates</td><td>every change, with author</td></tr>
+    <tr><td>timeline</td><td>grouped entries</td></tr>
+    <tr><td>checkpoints</td><td>full saved states</td></tr>
+    <tr><td>users</td><td>humans and LLMs (never hard-deleted)</td></tr>
+  </table></div>
+  <ol class="steps">
+    <li>Changes are saved as rows. Quick edits are merged.</li>
+    <li>The <code>.wf</code> files are rewritten after changes. They are git-friendly.</li>
+    <li>If a file is edited outside the app, a <b>banner</b> offers "import as a change".</li>
+    <li>Old rows are compacted: the last 200 rows and 24 h stay.</li>
+    <li>If derived tables fall behind, they are rebuilt. The document wins.</li>
+  </ol>
+</section>
+
+<!-- 11 -->
+<section id="s11" tabindex="-1">
+  <h2><span class="n">11</span>Roadmap</h2>
+  <p>Every milestone works on desktop <b>and</b> phone. Tap targets are 44 px or more.</p>
+  <ol class="road">
+    <li data-m="M0"><b>Model + converter</b><span>IW v0.2.0 linked. Generator, parser, matcher. Tests.</span></li>
+    <li data-m="M1"><b>Skeleton</b><span><code>open_canvas</code>, render, sync two tabs, read and edit tools.</span></li>
+    <li data-m="M2"><b>Canvas editing</b><span>Select, move, resize, presence, stale-edit rejection.</span></li>
+    <li data-m="M3"><b>Comments + suggestions</b><span>Area comments, full lifecycle, Apply and Dismiss.</span></li>
+    <li data-m="M4"><b>Screens + variants</b><span>Board view, variants, shared parts.</span></li>
+    <li data-m="M5"><b>History + vision</b><span>Undo, timeline, checkpoints, png and svg, export.</span></li>
+    <li data-m="M6"><b>Touch polish</b><span>Open server + token, QR, public link (60 min), gestures, phone tests.</span></li>
+  </ol>
+  <footer>Source: docs/spec-v1.md and docs/decisions.md.</footer>
+</section>
+</main>
+
+<script>
+(function () {
+  var links = Array.prototype.slice.call(document.querySelectorAll('.toc a'));
+  var map = {};
+  links.forEach(function (a) { map[a.getAttribute('href').slice(1)] = a; });
+  function setCurrent(id) {
+    links.forEach(function (a) { a.removeAttribute('aria-current'); });
+    var a = map[id];
+    if (!a) return;
+    a.setAttribute('aria-current', 'true');
+    var nav = a.parentNode;
+    var left = a.offsetLeft - (nav.clientWidth - a.offsetWidth) / 2;
+    nav.scrollTo({ left: left, behavior: 'auto' });
+  }
+  if ('IntersectionObserver' in window) {
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) { if (e.isIntersecting) setCurrent(e.target.id); });
+    }, { rootMargin: '-72px 0px -65% 0px', threshold: 0 });
+    document.querySelectorAll('main section[id]').forEach(function (s) { io.observe(s); });
+  }
+})();
+</script>
+</body>
+</html>

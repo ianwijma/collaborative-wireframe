@@ -1,0 +1,57 @@
+# Desktop 2: Threads open on the right. One thread expanded: status, replies, Show change, reply box. Open threads only.
+1280x800
+ico 8 6 44 42 menu
+sel 52 6 232 42 Chats - 1 of 3
+chip 244 10 394 38 Claude working .f .orange
+btn 404 8 474 40 Undo .s
+btn 482 8 602 40 Undo Claude .s
+btn 610 8 680 40 Redo .s
+l 0 48 1280 48
+
+# icon rail (active = Threads)
+l 72 48 72 800
+ico 20 62 52 94 plus
+n 10 98 Elements .11
+ico 20 134 52 166 edit
+n 13 170 Comment .11
+b 6 200 66 264 .r8
+ico 20 206 52 238 mail
+n 13 242 Threads .11
+
+# canvas
+b 80 56 932 792 .d
+b 306 68 706 784 .r8
+h 326 80 Messages
+search 326 120 686 160 Search
+list 326 172 686 330 Ana | Team | Bob
+b 326 350 526 386 .r8
+t 336 360 Is the build ready? .13
+b 486 396 686 432 .r8 .f
+t 496 406 Yes .13
+in 326 700 606 744 Message
+btn 614 700 686 744 Send
+b 318 76 694 114 .d .gray
+o 270 80 298 108 2 .f .gray
+b 318 166 694 336 .d .orange
+o 270 170 298 198 1 .f .orange
+
+# threads panel
+l 940 48 940 800
+o 956 58 980 82 1 .f .orange
+t 988 60 Thread 1 .b
+ico 1230 54 1264 86 close
+seg 956 96 1264 128 Open | *Working | Resolved
+t 956 142 Make this a chat list .b
+n 956 162 Ian - 2 min ago
+b 956 186 1264 222 .r8
+t 966 196 Claude: turning bubbles into rows .12
+b 956 230 1264 266 .r8
+t 966 240 Ian: also keep the avatars .12
+b 956 274 1264 310 .r8
+t 966 284 Claude: done, avatars added .12
+btn 956 322 1120 362 Show change .s
+in 956 374 1190 418 Reply...
+btn 1198 374 1264 418 Send
+t 956 460 Also open .b
+list 956 486 1264 538 2 - Rename the header
+chk 956 554 1264 578 Show resolved (2)

@@ -1,0 +1,28 @@
+# Phone m3a: creating an area comment. Comment tab, drag a region, type, post. Keyboard up, tabs hidden
+phone
+status
+ico 8 52 48 88 menu
+sel 56 52 236 88 Chats - 1 of 3
+chip 244 56 374 84 Drag to mark an area .f .blue
+
+b 8 100 382 584 .d
+b 36 112 354 584 .r8
+h 52 122 Messages
+search 48 162 342 200 Search
+list 48 212 342 368 Ana | Team | Bob
+
+# new region, dashed blue with corner handles
+b 44 208 346 372 .d .blue
+b 40 204 48 212 .f .blue
+b 342 204 350 212 .f .blue
+b 40 368 48 376 .f .blue
+b 342 368 350 376 .f .blue
+
+# input card (goes to Claude by default)
+b 12 392 378 574 .r8 .f
+t 24 402 New comment for Claude .b
+in 24 432 366 476 Make this a chat list
+btn 24 500 150 544 Cancel .s
+btn 250 500 366 544 Post
+
+kbd

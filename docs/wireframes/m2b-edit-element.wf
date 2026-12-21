@@ -1,0 +1,33 @@
+# Phone m2b: an element is selected, its fields open in the same bottom sheet
+phone
+status
+ico 8 52 48 88 menu
+sel 56 52 236 88 Chats - 1 of 3
+chip 244 56 374 84 Claude working .f .orange
+
+b 8 100 382 764 .d
+b 36 112 354 752 .r8
+h 52 122 Messages
+search 48 162 342 200 Search
+list 48 212 342 368 Ana | Team | Bob
+b 52 384 230 420 .r8
+t 62 394 Is the build ready? .13
+b 150 430 336 466 .r8 .f
+t 160 440 Yes .13
+in 48 690 270 734 Message
+btn 278 690 342 734 Send
+
+# selection: blue dashed box with corner handles (drag to move, drag handle to resize)
+b 44 156 346 206 .d .blue
+b 40 152 48 160 .f .blue
+b 342 152 350 160 .f .blue
+b 40 202 48 210 .f .blue
+b 342 202 350 210 .f .blue
+
+tabs *Elements | Comment | Threads
+dim 40
+sheet Search field
+in 16 548 374 592 Text: Search
+chk 16 604 374 634 Required
+seg 16 646 374 686 *Fill | Outline
+btn 16 704 374 748 Delete .s
