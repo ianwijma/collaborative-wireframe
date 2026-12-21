@@ -24,7 +24,7 @@ export function createDoc(name: string, seed: number = Math.floor(Math.random() 
   return doc;
 }
 
-function writeCanvas(m: Y.Map<unknown>, canvas: Canvas): void {
+export function writeCanvas(m:Y.Map<unknown>, canvas: Canvas): void {
   for (const k of ["preset", "w", "h", "style"] as const) {
     const v = canvas[k];
     if (v !== undefined) m.set(k, v);
@@ -103,13 +103,54 @@ export function addScreen(
   return { screenId, variantId };
 }
 
-/** The variant map; defaults to the screen's main variant. */
+/** `variantId` of a part container (spec 12). */
+export const PART_VARIANT = "@part";
+const PART_PREFIX = "@part:";
+
+/** `screenId` that addresses the part `partId` as a container: `@part:<partId>`. */
+export function partContainerId(partId: string): string {
+  return `${PART_PREFIX}${partId}`;
+}
+
+/** The part id of a `@part:<partId>` screen id; undefined for a normal screen id. */
+export function parsePartContainer(screenId: string): string | undefined {
+  return screenId.startsWith(PART_PREFIX) && screenId.length > PART_PREFIX.length
+    ? screenId.slice(PART_PREFIX.length)
+    : undefined;
+}
+
+/**
+ * The container map (has `canvas` and `elements`) of `(screenId, variantId)`: a screen variant (defaults to the
+ * screen's main variant) or, for the sentinel `@part:<id>` / `@part`, the part map.
+ */
 export function getVariant(doc: Y.Doc, screenId: string, variantId?: string): Y.Map<unknown> | undefined {
+  const partId = parsePartContainer(screenId);
+  if (partId !== undefined) {
+    if (variantId !== undefined && variantId !== PART_VARIANT) return undefined;
+    return doc.getMap<Y.Map<unknown>>("parts").get(partId);
+  }
   const screen = doc.getMap<Y.Map<unknown>>("screens").get(screenId);
   if (!screen) return undefined;
-  const id = variantId ?? (screen.get("main") as string | undefined);
+  const id = variantId ?? effectiveMain(screen);
   if (!id) return undefined;
   return (screen.get("variants") as Y.Map<Y.Map<unknown>> | undefined)?.get(id);
+}
+
+/** Variant ids of a screen map by (createdAt, id). */
+export function sortedVariantIds(screen: Y.Map<unknown>): string[] {
+  const variants = screen.get("variants") as Y.Map<Y.Map<unknown>> | undefined;
+  return [...(variants?.entries() ?? [])]
+    .map(([id, v]) => ({ id, at: (v.get("createdAt") as number | undefined) ?? 0 }))
+    .sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map((v) => v.id);
+}
+
+/** The stored main variant of a screen map, or the first variant when it is gone (concurrent delete). */
+export function effectiveMain(screen: Y.Map<unknown>): string | undefined {
+  const stored = screen.get("main");
+  const variants = screen.get("variants") as Y.Map<Y.Map<unknown>> | undefined;
+  if (typeof stored === "string" && stored !== "" && variants?.has(stored)) return stored;
+  return sortedVariantIds(screen)[0];
 }
 
 export function getVariantElements(variant: Y.Map<unknown>): YElements {

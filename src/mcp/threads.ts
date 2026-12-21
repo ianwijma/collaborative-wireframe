@@ -67,7 +67,8 @@ export function readThreads(doc: HostedDoc): ThreadOut[] {
     }
     return ids;
   };
-  return comments.map((c) => {
+  // OQ-63: comments of a deleted screen/variant/part stay in the doc but are hidden here
+  return comments.filter((c) => getVariant(doc.ydoc, c.screen, c.variant) !== undefined).map((c) => {
     const t = { screenId: c.screen, variantId: c.variant };
     return {
       ...c,

@@ -24,7 +24,7 @@ import {
   setCommentStatus,
   type AuthorRef,
 } from "../src/model/comments.js";
-import { getVariant, getVariantElements, listElements } from "../src/model/doc.js";
+import { addScreen, getVariant, getVariantElements, listElements } from "../src/model/doc.js";
 import { LISTENING_GRACE_MS, type HostedDoc } from "../src/server/host.js";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -299,7 +299,9 @@ describe("wait_for_comments", () => {
     const { ctx, doc, screen } = await open();
     ctx.commentCursor = { doc: "default", cursor: 0 };
     const first = { cursor: 0 };
-    const other = comment(doc, "other-screen-id");
+    // a comment on a screen that does not exist is hidden (OQ-63), so the other screen is a real one
+    const otherScreen = addScreen(doc.ydoc, { name: "Other" });
+    const other = comment(doc, otherScreen.screenId, { variant: otherScreen.variantId });
     vi.useFakeTimers();
     const filtered = waitForComments(ctx, { screen, timeout_s: 1 });
     await vi.advanceTimersByTimeAsync(1000);

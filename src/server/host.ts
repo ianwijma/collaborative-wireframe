@@ -11,7 +11,8 @@ import {
   resolvedSuggestionStatus,
   type Reply,
 } from "../model/comments.js";
-import { addScreen, createDoc, elementToPlain, getVariant, getVariantElements } from "../model/doc.js";
+import { PART_TYPE } from "../catalog/catalog.js";
+import { PART_VARIANT, addScreen, createDoc, elementToPlain, getVariant, getVariantElements, partContainerId } from "../model/doc.js";
 import type { Element } from "../model/types.js";
 import { LLM_USER, type AwarenessState, type LlmAwareness } from "../model/presence.js";
 import { startHttp, type RunningHttp } from "./http.js";
@@ -89,6 +90,11 @@ function mergeKind(a: EditKind | undefined, b: EditKind): EditKind {
   return a === "add" || b === "add" ? "add" : "update";
 }
 
+/** Key prefix of the elements of a part: `@part:<partId>/@part/` (same shape as `<screen>/<variant>/`). */
+function partPrefix(partId: string): string {
+  return `${partContainerId(partId)}/${PART_VARIANT}/`;
+}
+
 function isAwarenessState(s: unknown): s is AwarenessState {
   const u = (s as { user?: { kind?: unknown } } | null | undefined)?.user;
   return u !== undefined && u !== null && (u.kind === "human" || u.kind === "llm");
@@ -112,6 +118,10 @@ export class HostedDoc {
   /** keys of human deletes still tracked, oldest first; capped at MAX_HUMAN_DELETES */
   private readonly humanDeleteKeys = new Set<string>();
   private pending = new Map<string, EditKind>();
+  /** containers (screen variants, or all variants of a new screen) added by the current transaction: copies take records from their source */
+  private pendingAdded: Array<{ screen: string; variant?: string }> = [];
+  /** key prefixes (`<screen>/`, `<screen>/<variant>/`, `@part:<id>/@part/`) of containers the current transaction removed */
+  private pendingRemoved: string[] = [];
   private pendingAuthor = "human";
   /** awareness client ids of humans, the one whose state changed last at the end */
   private readonly humanClients: number[] = [];
@@ -140,6 +150,7 @@ export class HostedDoc {
     // observers run first, `pending` still holds the elements this transaction touched
     ydoc.on("afterTransaction", () => {
       this.markStale();
+      this.repairScreens();
       // an apply or dismiss that raced the `stale` above or another decision: put the real status back
       reconcileSuggestions(ydoc, "system");
       if (this.toReopen.size > 0) {
@@ -149,25 +160,47 @@ export class HostedDoc {
       }
     });
     // Observers run before the "update" event of the same transaction: collect here, stamp there.
+    // A container that is new in a transaction (a copy) makes no events of its own: only its parent map
+    // reports the added key, so a copy is never recorded as an element add (spec 12, bulk ops).
     ydoc.getMap("screens").observeDeep((events, tr) => {
       this.pendingAuthor = this.authorOf(tr.origin);
       for (const ev of events) {
         const path = ev.path as Array<string | number>;
-        if (path[1] !== "variants" || path[3] !== "elements" || path.length < 4) continue;
-        const prefix = `${String(path[0])}/${String(path[2])}/`;
-        if (path.length === 4) {
-          (ev as Y.YMapEvent<unknown>).keys.forEach((change, k) => {
-            const key = prefix + k;
-            this.pending.set(key, mergeKind(this.pending.get(key), change.action));
+        const keys = (ev as Y.YMapEvent<unknown>).keys;
+        if (path.length === 0) {
+          keys.forEach((change, k) => {
+            if (change.action === "add") this.pendingAdded.push({ screen: k });
+            else if (change.action === "delete") this.pendingRemoved.push(`${k}/`);
           });
-        } else {
-          const key = prefix + String(path[4]);
-          this.pending.set(key, mergeKind(this.pending.get(key), "update"));
+        } else if (path.length === 2 && path[1] === "variants") {
+          const screen = String(path[0]);
+          keys.forEach((change, k) => {
+            if (change.action === "add") this.pendingAdded.push({ screen, variant: k });
+            else if (change.action === "delete") this.pendingRemoved.push(`${screen}/${k}/`);
+          });
+        } else if (path[1] === "variants" && path[3] === "elements" && path.length >= 4) {
+          this.noteElementEvent(`${String(path[0])}/${String(path[2])}/`, path.length === 4, path[4], keys);
+        }
+      }
+    });
+    // parts: same records, keys `@part:<partId>/@part/<id>`
+    ydoc.getMap("parts").observeDeep((events, tr) => {
+      this.pendingAuthor = this.authorOf(tr.origin);
+      for (const ev of events) {
+        const path = ev.path as Array<string | number>;
+        const keys = (ev as Y.YMapEvent<unknown>).keys;
+        if (path.length === 0) {
+          keys.forEach((change, k) => {
+            if (change.action === "delete") this.pendingRemoved.push(partPrefix(k));
+          });
+        } else if (path[1] === "elements") {
+          this.noteElementEvent(partPrefix(String(path[0])), path.length === 2, path[2], keys);
         }
       }
     });
     ydoc.on("update", () => {
       this.seq++;
+      this.applyStructure();
       for (const [key, kind] of this.pending) {
         const edit: ElementEdit = { seq: this.seq, author: this.pendingAuthor, kind };
         this.elementEdits.set(key, edit);
@@ -336,14 +369,94 @@ export class HostedDoc {
     for (const wake of [...this.waiters]) wake();
   }
 
-  /** §6.1: a pending suggestion whose `before` elements this transaction changed becomes stale (origin `system`). */
+  /**
+   * Two people can delete the last variants of a screen at the same time (Discard all, Pick): the merge leaves a screen
+   * with no variant. It is removed here; when no screen is left, the D66 default screen comes back (origin `system`).
+   */
+  private repairScreens(): void {
+    const screens = this.ydoc.getMap<Y.Map<unknown>>("screens");
+    const empty = [...screens.entries()].filter(([, s]) => ((s.get("variants") as Y.Map<unknown> | undefined)?.size ?? 0) === 0).map(([id]) => id);
+    if (empty.length === 0) return;
+    this.ydoc.transact(() => {
+      for (const id of empty) screens.delete(id);
+      if (screens.size === 0) addScreen(this.ydoc, { name: "Screen 1" });
+    }, "system");
+  }
+
+  /** An element event of one container: `mapLevel` = the event is on the elements map itself (keys added/removed). */
+  private noteElementEvent(prefix: string, mapLevel: boolean, elementId: string | number | undefined, keys: Y.YMapEvent<unknown>["keys"]): void {
+    if (mapLevel) {
+      keys.forEach((change, k) => {
+        const key = prefix + k;
+        this.pending.set(key, mergeKind(this.pending.get(key), change.action));
+      });
+    } else {
+      const key = prefix + String(elementId);
+      this.pending.set(key, mergeKind(this.pending.get(key), "update"));
+    }
+  }
+
+  /**
+   * Structure changes of the transaction that just ended (spec 12): a copied container gets the records of its source
+   * (a human edit before the copy must still reject a stale LLM op on the copy); a removed container loses its records.
+   */
+  private applyStructure(): void {
+    const added = this.pendingAdded;
+    const removed = this.pendingRemoved;
+    this.pendingAdded = [];
+    this.pendingRemoved = [];
+    if (added.length === 0 && removed.length === 0) return;
+    const screens = this.ydoc.getMap<Y.Map<unknown>>("screens");
+    // a copy names its source in `copyOf` ("<screen>/<variant>"); only that is used
+    const containers = new Map<string, { screen: string; variant: string; copyOf: string | undefined }>();
+    for (const a of added) {
+      const variants = screens.get(a.screen)?.get("variants") as Y.Map<Y.Map<unknown>> | undefined;
+      if (!variants) continue;
+      for (const [vid, v] of variants) {
+        if (a.variant !== undefined && a.variant !== vid) continue;
+        const copyOf = v.get("copyOf");
+        containers.set(`${a.screen}/${vid}`, { screen: a.screen, variant: vid, copyOf: typeof copyOf === "string" ? copyOf : undefined });
+      }
+    }
+    for (const c of containers.values()) {
+      const elements = this.elementsOf(c.screen, c.variant);
+      if (!elements) continue;
+      const dst = `${c.screen}/${c.variant}/`;
+      const src = c.copyOf === undefined ? undefined : `${c.copyOf}/`;
+      if (src !== undefined && src !== dst) this.copyRecords(src, dst);
+      elements.forEach((m, id) => this.plain.set(dst + id, elementToPlain(m)));
+    }
+    for (const prefix of removed) this.dropRecords(prefix);
+  }
+
+  private copyRecords(src: string, dst: string): void {
+    for (const map of [this.elementEdits, this.humanEdits]) {
+      for (const [k, v] of [...map]) if (k.startsWith(src) && !map.has(dst + k.slice(src.length))) map.set(dst + k.slice(src.length), v);
+    }
+    for (const [k, v] of [...this.humanDeleted]) {
+      const to = dst + k.slice(src.length);
+      if (!k.startsWith(src) || this.humanDeleted.has(to)) continue;
+      this.humanDeleted.set(to, v);
+      this.humanDeleteKeys.add(to);
+    }
+  }
+
+  private dropRecords(prefix: string): void {
+    for (const map of [this.elementEdits, this.humanEdits, this.plain, this.humanDeleted, this.pending] as Array<Map<string, unknown>>) {
+      for (const k of [...map.keys()]) if (k.startsWith(prefix)) map.delete(k);
+    }
+    for (const k of [...this.humanDeleteKeys]) if (k.startsWith(prefix)) this.humanDeleteKeys.delete(k);
+  }
+
+  /** §6.1: a pending suggestion whose `before` elements this transaction changed, or whose container it removed, becomes stale (origin `system`). */
   private markStale(): void {
-    if (this.pending.size === 0) return;
+    const removed = this.pendingRemoved.length > 0;
+    if (this.pending.size === 0 && !removed) return;
     const stale = readSuggestions(this.ydoc).filter(
       (s) =>
         s.status === "pending" &&
-        Object.keys(s.before).some((id) => this.pending.has(`${s.screen}/${s.variant}/${id}`)) &&
-        isSuggestionStale(this.ydoc, s),
+        ((removed && !getVariant(this.ydoc, s.screen, s.variant)) ||
+          (Object.keys(s.before).some((id) => this.pending.has(`${s.screen}/${s.variant}/${id}`)) && isSuggestionStale(this.ydoc, s))),
     );
     if (stale.length === 0) return;
     const map = this.ydoc.getMap<Y.Map<unknown>>("suggestions");
@@ -362,6 +475,26 @@ export class HostedDoc {
     const prefix = `${screenId}/${variantId}/`;
     const out: Array<{ element: Element; edit: ElementEdit }> = [];
     for (const [key, d] of this.humanDeleted) if (key.startsWith(prefix) && d.edit.seq > base) out.push(d);
+    return out;
+  }
+
+  /** D11: human changes (also deletes) after `base` to the elements under a key prefix: `<screen>/` or `<screen>/<variant>/`. */
+  humanEditsUnder(prefix: string, base: number): Array<{ key: string; edit: ElementEdit }> {
+    const out: Array<{ key: string; edit: ElementEdit }> = [];
+    for (const [key, edit] of this.humanEdits) if (key.startsWith(prefix) && edit.seq > base) out.push({ key, edit });
+    return out;
+  }
+
+  /** D11: human changes after `base` to the part instances of `partId` on screens (present or deleted by a human). */
+  humanEditsOnInstances(partId: string, base: number): Array<{ key: string; edit: ElementEdit }> {
+    const out: Array<{ key: string; edit: ElementEdit }> = [];
+    for (const [key, edit] of this.humanEdits) {
+      if (edit.seq <= base || key.startsWith("@part:")) continue;
+      const [s, v, id] = key.split("/") as [string, string, string];
+      const m = this.elementsOf(s, v)?.get(id);
+      const el = m ? elementToPlain(m) : this.humanDeleted.get(key)?.element;
+      if (el?.type === PART_TYPE && el.props.partId === partId) out.push({ key, edit });
+    }
     return out;
   }
 

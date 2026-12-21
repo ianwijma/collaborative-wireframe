@@ -1,5 +1,5 @@
 import { PRESETS, canvasSize, isDockedType, resolveDocking, type DockItem } from "../catalog/docking.js";
-import { estimateTextSize, getEntry, type CatalogEntry } from "../catalog/catalog.js";
+import { estimateTextSize, getEntry, PART_TYPE, type CatalogEntry } from "../catalog/catalog.js";
 import type { Diagnostic } from "../iw/types.js";
 import type { Canvas, ElementProps } from "../model/types.js";
 import { unsupportedDiagnostic } from "./diagnostics.js";
@@ -230,7 +230,8 @@ export function parseWf(text: string): ParsedWf {
         continue;
       }
 
-      const entry = getEntry(lc);
+      // `part` is a model type (instance of a shared part), not an IW command
+      const entry = lc === PART_TYPE ? undefined : getEntry(lc);
       if (!entry) {
         const known = UNSUPPORTED_HELP[lc];
         diagnostics.push(

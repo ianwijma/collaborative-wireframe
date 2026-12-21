@@ -11,7 +11,19 @@ import {
   type CommentStatus,
   type RegionRect,
 } from "../../src/model/comments";
+import { PART_TYPE } from "../../src/catalog/catalog";
+import { addScreen } from "../../src/model/doc";
+import { createVariant } from "../../src/model/structure";
+import { Board } from "./Board";
 import { artMargin, Canvas } from "./Canvas";
+import { MenuButton, type MenuItemId } from "./Menu";
+import { Pane } from "./Pane";
+import { PartsPanel } from "./Parts";
+import { Switcher } from "./Switcher";
+import { VariantTabs } from "./VariantTabs";
+import { Variants } from "./Variants";
+import { WfDrawer } from "./WfDrawer";
+import { containerExists } from "./structure";
 import { authorOf, cardSuggestions, commentAt, notListening, threadsFor, useCommentData } from "./comments";
 import { CommentForm, CommentLayer, GhostLayer, popoverStyle } from "./Comments";
 import { ElementPicker } from "./ElementPicker";
@@ -64,6 +76,10 @@ export function App() {
   const { ydoc, awareness, status } = useSync(session);
   const [want, setWant] = useState<M.ViewWant | null>(null);
   const view = M.useView(ydoc, want);
+  const mode: M.ViewMode = want?.mode ?? "edit";
+  /** where `Back` goes after "Edit part" */
+  const [partFrom, setPartFrom] = useState<{ screen: string; variant: string } | null>(null);
+  const [side, setSide] = useState<"parts" | "wf" | null>(null);
   const rendered = useRendered(view);
   const peers = usePeers(awareness);
   const presence = usePresence(awareness, profile);
@@ -105,6 +121,19 @@ export function App() {
     else if (seen.current === selectedId) setSelectedId(null);
   }, [view, selectedId, selected]);
 
+  // the view moved (a switch, or the shown variant/screen/part was deleted and the view fell back): the selection,
+  // ghost and draft belong to the old container, an action must not hit the same id on another one
+  const viewKey = view ? `${view.screenId}/${view.variantId}` : null;
+  const lastViewKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (lastViewKey.current !== null && viewKey !== lastViewKey.current) {
+      setSelectedId(null);
+      setGhostId(null);
+      setDraft(null);
+    }
+    lastViewKey.current = viewKey;
+  }, [viewKey]);
+
   // awareness: what is shown and selected
   useEffect(() => {
     if (view) presence.setView(view.screenId, view.variantId);
@@ -121,6 +150,31 @@ export function App() {
     [ydoc, view?.screenId, view?.variantId, profile?.id],
   );
 
+  // ---- screens, variants, parts (M4) ----
+  const go = (w: M.ViewWant | null) => {
+    setWant(w);
+    setSelectedId(null);
+  };
+  const openPart = (partId: string) => {
+    if (view && !view.partId) setPartFrom({ screen: view.screenId, variant: view.variantId });
+    go(M.partWant(partId));
+    setSide(null);
+  };
+  const backFromPart = () => go(partFrom ? M.wantOf(partFrom.screen, partFrom.variant) : null);
+  const setMode = (m: M.ViewMode) => {
+    if (!view) return;
+    if (m === "variants" && view.partId) {
+      // variants belong to a screen: leave the part for the screen it was opened from
+      go(partFrom ? M.wantOf(partFrom.screen, partFrom.variant, m) : null);
+      return;
+    }
+    setWant({ screen: view.screenId, variant: view.variantId, mode: m });
+  };
+  const curScreen = view && !view.partId ? view.screens.find((s) => s.id === view.screenId) : undefined;
+  const partInst = selected?.type === PART_TYPE ? selected : undefined;
+  const partInstName = partInst ? view?.parts.find((p) => p.id === partInst.props.partId)?.name : undefined;
+  const partInstId = typeof partInst?.props.partId === "string" ? partInst.props.partId : undefined;
+
   const actions: EditActions | undefined =
     target && selected
       ? {
@@ -128,6 +182,7 @@ export function App() {
           setSize: (n) => M.setSize(target, selected.id, n),
           setFlags: (f) => M.setFlags(target, selected.id, f),
           duplicate: () => {
+            if (selected.type === PART_TYPE) return;
             const id = M.duplicate(target, selected.id);
             if (id) setSelectedId(id);
           },
@@ -136,6 +191,9 @@ export function App() {
             M.remove(target, selected.id);
             setSelectedId(null);
           },
+          ...(partInst && partInstId !== undefined
+            ? { part: { name: partInstName ?? "Missing part", open: () => openPart(partInstId) } }
+            : {}),
         }
       : undefined;
 
@@ -147,6 +205,35 @@ export function App() {
   const shownThreads = threads.filter((c) => c.status !== "resolved" || showResolved || c.id === threadId);
   const origin = profile ? `human:${profile.id}` : "human";
   const me = profile ? authorOf(profile) : undefined;
+  // comments of a removed screen, variant or part stay in the doc but are not shown (OQ-63)
+  const liveComments = view
+    ? data.comments.filter((c) => containerExists(view.screens, view.parts, c.screen, c.variant))
+    : data.comments;
+
+  const addNewScreen = () => {
+    if (!ydoc) return;
+    const made: { screenId?: string; variantId?: string } = {};
+    ydoc.transact(() => {
+      Object.assign(made, addScreen(ydoc));
+    }, origin);
+    if (made.screenId && made.variantId) go(M.wantOf(made.screenId, made.variantId));
+  };
+  const addNewVariant = () => {
+    if (!ydoc || !view || view.partId) return;
+    try {
+      go(M.wantOf(view.screenId, createVariant(ydoc, view.screenId, view.variantId, {}, origin)));
+    } catch {
+      // the screen or variant was removed meanwhile
+    }
+  };
+  const insertPart = (partId: string) => {
+    const board = boardRef.current?.getBoundingClientRect();
+    const areaBox = areaRef.current?.getBoundingClientRect();
+    if (!target || !view || !board || !areaBox || zoom <= 0) return;
+    const id = M.addPart(target, partId, visibleCentre(areaBox, board, zoom), selectedId ?? undefined);
+    if (id) setSelectedId(id);
+    setSheetOpen(false);
+  };
 
   for (const s of data.suggestions) if (s.status === "pending") seenPending.current.add(s.id);
   const cards = view ? cardSuggestions(data.suggestions, view.screenId, view.variantId, seenPending.current, hidden) : [];
@@ -169,8 +256,7 @@ export function App() {
       // a suggestion on another screen: show that screen first, or the ghost has nothing to draw on
       const s = data.suggestions.find((x) => x.id === id);
       if (s && view && (s.screen !== view.screenId || s.variant !== view.variantId)) {
-        setWant({ screen: s.screen, variant: s.variant });
-        setSelectedId(null);
+        go({ screen: s.screen, variant: s.variant });
         setGhostId(id);
         return;
       }
@@ -188,7 +274,10 @@ export function App() {
 
   const pickThread = (id: string | null) => {
     setThreadId(id);
-    if (id) setThreadsOpen(true);
+    if (id) {
+      setThreadsOpen(true);
+      setSide(null);
+    }
   };
   const leaveCommentMode = () => {
     setCommentMode(false);
@@ -204,6 +293,7 @@ export function App() {
   const toggleThreads = () => {
     setThreadsOpen((o) => !o);
     setThreadId(null);
+    setSide(null);
   };
   const post = (body: string, assignee: "llm" | "human") => {
     if (!ydoc || !view || !me || !draft) return;
@@ -259,7 +349,7 @@ export function App() {
   };
 
   // phone: keep the selected element above the edit sheet
-  const showEditSheet = phone && !!selected && !sheetOpen;
+  const showEditSheet = phone && !!selected && !sheetOpen && side === null && mode === "edit";
   useEffect(() => {
     if (!showEditSheet || !selected || !view) return;
     const frame = requestAnimationFrame(() => {
@@ -380,7 +470,39 @@ export function App() {
   return (
     <div className="app">
       <TopBar
-        screenName={view?.screenName ?? ""}
+        menu={
+          <MenuButton
+            phone={phone}
+            onPick={(id: MenuItemId) => {
+              if (id === "board" || id === "variants") {
+                setMode(id);
+                if (phone) setSide(null);
+              } else {
+                setSide(id === "parts" ? "parts" : "wf");
+                setThreadsOpen(false);
+                setThreadId(null);
+                if (phone && mode !== "edit") setMode("edit");
+              }
+            }}
+          />
+        }
+        switcher={
+          <Switcher
+            screens={view?.screens ?? []}
+            currentId={view?.screenId ?? ""}
+            part={
+              view?.partId
+                ? {
+                    name: view.screenName,
+                    backTo: view.screens.find((s) => s.id === partFrom?.screen)?.name ?? view.screens[0]?.name ?? "screen",
+                  }
+                : undefined
+            }
+            onPick={(sid, vid) => go(M.wantOf(sid, vid))}
+            onAdd={addNewScreen}
+            onBack={backFromPart}
+          />
+        }
         status={status}
         peers={peers}
         phone={phone}
@@ -420,13 +542,26 @@ export function App() {
             </nav>
             {panelOpen && (
               <aside className="panel">
-                <ElementPicker layout="list" hint="Click to add it. Select on canvas to edit." onAdd={add} />
+                <ElementPicker
+                  layout="list"
+                  hint="Click to add it. Select on canvas to edit."
+                  onAdd={add}
+                  {...(view && !view.partId ? { parts: view.parts, onAddPart: insertPart } : {})}
+                />
               </aside>
             )}
           </>
         )}
         <div className="canvas-wrap">
-          <ListeningBanner peers={peers} comments={data.comments} />
+          <ListeningBanner peers={peers} comments={liveComments} />
+          {view && curScreen && curScreen.variants.length >= 2 && (
+            <VariantTabs
+              screen={curScreen}
+              currentId={view.variantId}
+              onPick={(vid) => go(M.wantOf(view.screenId, vid))}
+              onAdd={addNewVariant}
+            />
+          )}
           <div className="canvas-area">
           <main className="canvas" ref={areaRef}>
             <div className="stage" style={{ padding: `${PAD + margin.y * zoom}px ${PAD + margin.x * zoom}px` }}>
@@ -473,8 +608,43 @@ export function App() {
               }}
             />
           )}
+          {ydoc && view && mode === "board" && (
+            <Pane kind="main" phone={phone} title="All screens" label="All screens" onClose={() => setMode("edit")}>
+              <Board
+                doc={ydoc}
+                origin={origin}
+                currentId={view.screenId}
+                phone={phone}
+                onOpen={(sid, vid) => go(M.wantOf(sid, vid))}
+                onAdd={addNewScreen}
+              />
+            </Pane>
+          )}
+          {ydoc && view && mode === "variants" && !view.partId && (
+            <Pane kind="main" phone={phone} title={`Variants of ${view.screenName}`} label="Variants" onClose={() => setMode("edit")}>
+              <Variants
+                doc={ydoc}
+                origin={origin}
+                screenId={view.screenId}
+                phone={phone}
+                onPick={(vid) => go(M.wantOf(view.screenId, vid))}
+                onKeepAll={() => go(M.wantOf(view.screenId, curScreen?.main ?? view.variantId, "board"))}
+                onDiscarded={() => go(M.wantOf(view.screenId, curScreen?.main ?? view.variantId))}
+              />
+            </Pane>
+          )}
           </div>
         </div>
+        {side === "parts" && ydoc && view && (
+          <Pane kind="side" phone={phone} title="Parts" label="Parts" onClose={() => setSide(null)}>
+            <PartsPanel doc={ydoc} origin={origin} parts={view.parts} currentPartId={view.partId} onOpen={openPart} />
+          </Pane>
+        )}
+        {side === "wf" && view && (
+          <Pane kind="side" phone={phone} title=".wf" label=".wf" badge="Read only" onClose={() => setSide(null)}>
+            <WfDrawer view={view} selectedId={selectedId} onSelect={setSelectedId} />
+          </Pane>
+        )}
         {!phone && threadsOpen && (
           <aside className="panel threads" aria-label="Threads">
             <ThreadsPanel {...threadProps} />
@@ -502,7 +672,13 @@ export function App() {
           </button>
         </nav>
       )}
-      {phone && sheetOpen && <ElementsSheet onAdd={add} onClose={() => setSheetOpen(false)} />}
+      {phone && sheetOpen && (
+        <ElementsSheet
+          onAdd={add}
+          onClose={() => setSheetOpen(false)}
+          {...(view && !view.partId ? { parts: view.parts, onAddPart: insertPart } : {})}
+        />
+      )}
       {phone && draft && (
         <section className="sheet comment" role="dialog" aria-label="New comment">
           <CommentForm onCancel={() => setDraft(null)} onPost={post} />

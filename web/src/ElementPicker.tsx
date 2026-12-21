@@ -13,13 +13,20 @@ export function ElementPicker({
   layout,
   hint,
   onAdd,
+  parts,
+  onAddPart,
 }: {
   layout: "list" | "grid";
   hint: string;
   onAdd: (type: string) => void;
+  /** shared parts to insert as instances (a Parts group at the end); omit inside a part (no nesting) */
+  parts?: readonly { id: string; name: string }[];
+  onAddPart?: (partId: string) => void;
 }) {
   const [query, setQuery] = useState("");
   const groups = pickerGroups(query);
+  const q = query.trim().toLowerCase();
+  const shownParts = (parts ?? []).filter((p) => !q || p.name.toLowerCase().includes(q) || "part".includes(q));
   return (
     <div className={`picker ${layout}`}>
       <label className="search">
@@ -47,7 +54,21 @@ export function ElementPicker({
             </ul>
           </section>
         ))}
-        {groups.length === 0 && <p className="nomatch">No match</p>}
+        {shownParts.length > 0 && onAddPart && (
+          <section className="group" aria-label="Parts">
+            <h3>Parts</h3>
+            <ul className="types">
+              {shownParts.map((p) => (
+                <li key={p.id}>
+                  <button type="button" className="type" data-testid="insert-part" data-part={p.id} onClick={() => onAddPart(p.id)}>
+                    {p.name}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+        {groups.length === 0 && shownParts.length === 0 && <p className="nomatch">No match</p>}
       </div>
       <p className="hint">{hint}</p>
     </div>

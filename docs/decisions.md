@@ -93,5 +93,13 @@ Note (2026-12-21): D9–D29 are now written into docs/spec-v1.md (storage schema
 | 82 | (OQ-50) The `set_status` note shows in the Claude chip tooltip (hover/tap); cleared on idle/stop. | PR #4 |
 | 83 | (OQ-51) Human-delete records for `base` checks: keep the last 1000 per doc. | PR #4 |
 | 84 | (OQ-52) Elements panel groups: Basic, Form, Bars, Overlays, Text, Full-screen. | PR #4 |
+| 85 | (OQ-53) Variants view: tick one or more variants, then Pick. The first picked becomes main, the other picked ones stay as variants (mix and match), the unpicked ones are deleted. | plan-m4 |
+| 86 | (OQ-59) Deleting a part in use is allowed after a confirm ("used on N screens"); it is removed everywhere. | plan-m4 |
+| 87 | (OQ-63) Comments of a deleted variant move to the same position on the main variant, as area comments. Comments of a deleted screen are marked resolved and stay readable in the thread list, pointing to nowhere. Pending suggestions there become `stale`. | plan-m4 |
+| 88 | (OQ-65) Compare in M4 = two variants side by side, no highlighting. | plan-m4 |
+| 89 | (OQ-56) Phone menu: All screens, Variants, Parts, View .wf; Timeline and Undo shown disabled until M5. | plan-m4 |
+| 90 | (OQ-57) Screen rename/duplicate/reorder/delete on board cards and in the top-bar switcher (⋯ per row). | plan-m4 |
+| 91 | (OQ-66) Parts are inserted from a "Parts" group at the end of the Elements panel; no "make part from selection" in M4. | plan-m4 |
+| 92 | (lead, OQ-54/55/58/60/61/62/64/67) Technical defaults of plan-m4 accepted as written: `recommended` flag, `.wf` drawer on the right (06) / sheet on phone, fixed-size part instances, part addressing, `write_wf` instance matching, base rules for structure deletes, letter variant names, `variant:"*"`. | plan-m4 |
 
 Note (2026-12-21): D40–D47 written into docs/spec-v1.md; D42 and D45 are listed under "Approved requests" in docs/iw-requirements.md.

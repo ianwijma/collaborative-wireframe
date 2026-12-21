@@ -228,7 +228,30 @@ export const CATALOG: readonly CatalogEntry[] = [
   },
 ];
 
-const BY_TYPE = new Map(CATALOG.map((e) => [e.type, e]));
+/** Element type of a shared-part instance (spec 3.3). Ours, not an IW command: never written to `.wf` as `part`. */
+export const PART_TYPE = "part";
+
+/**
+ * Catalog entry of a part instance. Not in `CATALOG` (so not in the picker, `list_element_types`, the drift
+ * test or the `.wf` parser), but `getEntry("part")` finds it. `props.partId` names the part; w/h = the part's
+ * canvas size, set on insert.
+ */
+export const PART_ENTRY: CatalogEntry = {
+  type: PART_TYPE,
+  aliases: [],
+  kind: "box",
+  group: "box",
+  description: "Instance of a shared part; w and h are the part's canvas size",
+  defaultSize: { w: 390, h: 96 },
+  flags: [],
+  size: false,
+  usesLabel: false,
+  parts: false,
+  defaultLabel: "",
+  example: "(not written to .wf)",
+};
+
+const BY_TYPE = new Map<string, CatalogEntry>([...CATALOG.map((e): [string, CatalogEntry] => [e.type, e]), [PART_TYPE, PART_ENTRY]]);
 
 /** Entry by canonical name or alias (case-insensitive, like IW). */
 export function getEntry(name: string): CatalogEntry | undefined {

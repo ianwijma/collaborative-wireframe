@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
+import { PART_TYPE } from "../../src/catalog/catalog";
 import type { RegionRect } from "../../src/model/comments";
 import type { Element } from "../../src/model/types";
 import { regionFromDrag, regionFromTap } from "./comments";
@@ -249,6 +250,22 @@ export function Canvas(p: CanvasProps) {
         onPointerLeave={leave}
         onDoubleClick={dbl}
       >
+        {view.elements
+          .filter((e) => e.type === PART_TYPE)
+          .map((e) => {
+            const name = view.parts.find((x) => x.id === e.props.partId)?.name;
+            return (
+              <div
+                key={e.id}
+                className={`part-inst${name === undefined ? " missing" : ""}`}
+                data-testid="part-instance"
+                data-element={e.id}
+                style={box(elementRect(e, view.size), zoom)}
+              >
+                <span className="part-tag">{name ?? "Missing part"}</span>
+              </div>
+            );
+          })}
         <PeerLayer view={view} peers={p.peers} zoom={zoom} />
         {p.overlayExtra}
         {rubber && <div className="draft" style={box(rubber, zoom)} />}
