@@ -15,6 +15,8 @@ export interface Peer {
   activeAt: number | undefined;
   /** LLM only: set by its `set_status` tool (D72) */
   working?: boolean | undefined;
+  /** LLM only: a `wait_for_comments` call is pending (D18); read defensively */
+  listening?: boolean | undefined;
   /** when `cursor` last changed (ms), for the 10 s hide rule */
   cursorAt: number;
   /** LOCAL time (ms) at which the current `activeAt` value arrived (server and local clocks may differ) */
@@ -64,6 +66,7 @@ export function usePeers(awareness: Awareness | undefined): Peer[] {
           dragging: s.dragging ?? null,
           activeAt,
           working: "working" in s ? (s as { working?: boolean }).working === true : undefined,
+          listening: (s as { listening?: unknown }).listening === true,
           cursorAt: cursorAt.current.get(clientId) ?? 0,
           activeSeenAt,
         });

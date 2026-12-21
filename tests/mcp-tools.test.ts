@@ -757,7 +757,7 @@ describe("LLM presence, get_context, read_canvas scope selection", () => {
 });
 
 describe("over MCP (in-memory transport)", () => {
-  it("lists the seven tools and returns small JSON text", async () => {
+  it("lists the tools and returns small JSON text", async () => {
     const ctx = createContext({ port: 0 });
     cleanup.push(() => ctx.host.close());
     const server = createMcpServer(ctx);
@@ -769,7 +769,21 @@ describe("over MCP (in-memory transport)", () => {
     });
 
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(tools).toEqual(["edit_elements", "get_context", "list_element_types", "open_canvas", "read_canvas", "set_status", "write_wf"]);
+    expect(tools).toEqual([
+      "edit_elements",
+      "get_context",
+      "list_comments",
+      "list_element_types",
+      "list_suggestions",
+      "open_canvas",
+      "read_canvas",
+      "reply_comment",
+      "set_comment_status",
+      "set_status",
+      "suggest",
+      "wait_for_comments",
+      "write_wf",
+    ]);
 
     const call = async (name: string, args: Record<string, unknown>) => {
       const res = (await client.callTool({ name, arguments: args })) as { content: Array<{ type: string; text: string }>; isError?: boolean };

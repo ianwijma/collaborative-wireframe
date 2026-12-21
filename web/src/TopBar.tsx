@@ -22,11 +22,14 @@ export function TopBar({
   status,
   peers,
   phone,
+  hint,
 }: {
   screenName: string;
   status: SyncStatus;
   peers: Peer[];
   phone: boolean;
+  /** blue chip shown instead of the Claude chip on a phone (comment mode) */
+  hint?: string;
 }) {
   const now = useNow(1000);
   const llm = llmStatus(peers, now);
@@ -43,7 +46,12 @@ export function TopBar({
         </svg>
       </button>
       <h1 className="name">{screenName}</h1>
-      {llm && (
+      {hint && (
+        <span className="chip hint-chip" role="status">
+          {hint}
+        </span>
+      )}
+      {llm && !(hint && phone) && (
         <span className={`chip claude ${llm}`} role="status">
           {llm === "working" ? "Claude working" : "Claude idle"}
         </span>

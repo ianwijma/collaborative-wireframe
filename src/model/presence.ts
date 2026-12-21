@@ -44,6 +44,8 @@ export interface LlmAwareness {
   activeAt: number;
   /** set by the `set_status` tool (D72): true while the LLM works on a task */
   working: boolean;
+  /** D18: true while a `wait_for_comments` call is pending (and 10 s after the last one ended) */
+  listening: boolean;
 }
 
 export type AwarenessState = HumanAwareness | LlmAwareness;
