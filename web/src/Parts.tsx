@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type * as Y from "yjs";
 import { createPart, deletePart, renamePart, type PartInfo } from "../../src/model/structure";
+import { ACT } from "./icons";
 import { Confirm, NameField } from "./Pane";
 import { partUse, usedOn } from "./structure";
 
@@ -70,12 +71,15 @@ export function PartsPanel({
                 mine === null && (
                   <div className="card-actions">
                     <button type="button" className="btn small" aria-label={`Open part ${p.name}`} onClick={() => onOpen(p.id)}>
+                      {ACT.open}
                       Open
                     </button>
                     <button type="button" className="btn small" aria-label={`Rename part ${p.name}`} onClick={() => setBusy({ id: p.id, kind: "rename" })}>
+                      {ACT.rename}
                       Rename
                     </button>
                     <button type="button" className="btn small danger" aria-label={`Delete part ${p.name}`} onClick={() => setBusy({ id: p.id, kind: "delete" })}>
+                      {ACT.trash}
                       Delete
                     </button>
                   </div>
