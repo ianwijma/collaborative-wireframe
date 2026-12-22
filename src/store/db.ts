@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -526,6 +526,13 @@ export class Store {
     mkdirSync(home, { recursive: true, mode: 0o700 });
     secureHome(home);
     const lock = join(home, "host.lock");
+    // what the lock said before we took it: put back when the store cannot be opened (the old holder is alive)
+    let previous: string | undefined;
+    try {
+      previous = readFileSync(lock, "utf8");
+    } catch {
+      // no lock yet
+    }
     if (!takeLock(lock, opts.stalePid !== undefined ? { stalePid: opts.stalePid } : {})) return undefined;
     // three processes taking over one stale lock: be sure the file names us before anything is opened
     opts.hooks?.afterLock?.();
@@ -541,11 +548,17 @@ export class Store {
       }
       return store;
     } catch (e) {
-      try {
-        unlinkSync(lock);
-      } catch {
-        // already gone
+      // Give the previous holder's pid back (only when the lock is still ours); a locked db means a live holder still
+      // has it: be no host (the caller follows or runs in memory). Any other error (a newer schema) is thrown.
+      if (lockPid(lock) === process.pid) {
+        try {
+          if (previous !== undefined && /locked|busy/i.test(String(e))) writeFileSync(lock, previous);
+          else unlinkSync(lock);
+        } catch {
+          // already gone
+        }
       }
+      if (/locked|busy/i.test(String(e))) return undefined;
       throw e;
     }
   }

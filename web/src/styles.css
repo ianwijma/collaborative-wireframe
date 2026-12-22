@@ -444,6 +444,11 @@ button:disabled {
   -webkit-user-select: none;
 }
 
+/* the viewer cannot edit: one finger pans the board natively, the pinch is still ours */
+.viewer .overlay {
+  touch-action: pan-x pan-y;
+}
+
 .sel,
 .ghost,
 .peer-box {

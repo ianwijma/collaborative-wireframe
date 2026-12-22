@@ -41,6 +41,8 @@ export function useSync(session: Session | undefined): {
       // a viewer has no identity: it reads only
       params: session.view ? { token: session.token } : { token: session.token, user: getUserId() },
     });
+    // a viewer is invisible and sends no presence at all (D100)
+    if (session.view) provider.awareness.setLocalState(null);
     let connected = false;
     const update = () => {
       if (!connected) return;

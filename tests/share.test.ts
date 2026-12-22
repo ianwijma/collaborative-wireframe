@@ -11,7 +11,7 @@ import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
 import { DocHost } from "../src/server/host.js";
 import { listNet } from "../src/server/share.js";
-import { MAX_BUFFERED, SyncDoc } from "../src/server/sync.js";
+import { MAX_BUFFERED, MAX_BUFFERED_VIEWER, SyncDoc } from "../src/server/sync.js";
 import { funnelGuardPath, parseStatus, readFunnelOutput } from "../src/server/tailscale.js";
 
 const FAKE = resolve(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-tailscale.mjs");
@@ -239,19 +239,14 @@ describe("timeout", () => {
     expect(alive(pid)).toBe(false);
   });
 
-  it("a request on the public listener and an edit of the doc reset it", async () => {
+  it("an edit of the doc resets it (D99)", async () => {
     const { host } = await mkHost("ok", { CW_SHARE_TIMEOUT_MS: "600" });
     const s = await host.share.start("default");
-    const token = shareToken(s.url);
-    const port = host.share.publicPort!;
     const first = s.expiresAt!;
     await new Promise((r) => setTimeout(r, 200));
-    await get(port, `/?doc=default&token=${token}`);
-    const afterRequest = host.share.status().expiresAt!;
-    expect(afterRequest).toBeGreaterThan(first + 100);
-    await new Promise((r) => setTimeout(r, 200));
     host.get("default")!.ydoc.getMap("probe").set("edit", 1);
-    expect(host.share.status().expiresAt!).toBeGreaterThan(afterRequest + 100);
+    const afterEdit = host.share.status().expiresAt!;
+    expect(afterEdit).toBeGreaterThan(first + 100);
     // still live well past the first deadline, then gone without activity
     await new Promise((r) => setTimeout(r, 450));
     expect(host.share.status().state).toBe("live");
@@ -277,8 +272,8 @@ function rawViewer(port: number, token: string): { ws: WebSocket; step2: () => n
   return { ws, step2: () => step2, closed: () => closed };
 }
 
-describe("a scanner does not keep the link alive (finding 1)", () => {
-  it("requests without the share token leave the expiry alone; with it they reset it", async () => {
+describe("viewer activity never resets the timer (D99)", () => {
+  it("page loads, upgrades and viewer messages leave the expiry alone; only an edit moves it", async () => {
     const { host, token: main } = await mkHost("ok", { CW_SHARE_TIMEOUT_MS: "1000" });
     const s = await host.share.start("default");
     const token = shareToken(s.url);
@@ -295,15 +290,28 @@ describe("a scanner does not keep the link alive (finding 1)", () => {
     expect(await tryWs(`ws://127.0.0.1:${port}/sync/default?token=${main}`)).toBe(403);
     expect(await tryWs(`ws://127.0.0.1:${port}/sync/other?token=${token}`)).toBe(404);
     expect(host.share.status().expiresAt).toBe(first);
+    // a valid page load, a valid upgrade and viewer messages (sync + awareness) do not reset it either
     await get(port, `/?doc=default&token=${token}`);
+    const v = rawViewer(port, token);
+    await vi.waitFor(() => expect(v.ws.readyState).toBe(WebSocket.OPEN));
+    v.ws.send(STEP1);
+    v.ws.send(new Uint8Array([1, 0]));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(host.share.status().expiresAt).toBe(first);
+    host.get("default")!.ydoc.getMap("probe").set("edit", 1);
     expect(host.share.status().expiresAt!).toBeGreaterThan(first + 150);
   });
 
-  it("and a scanner alone lets the link time out", async () => {
+  it("and a viewer (page loads, open socket, messages) alone lets the link time out", async () => {
     const { host } = await mkHost("ok", { CW_SHARE_TIMEOUT_MS: "500" });
     await host.share.start("default");
     const port = host.share.publicPort!;
-    const t = setInterval(() => void get(port, "/").catch(() => undefined), 50);
+    const token = shareToken(host.share.status().url);
+    const v = rawViewer(port, token);
+    const t = setInterval(() => {
+      void get(port, `/?doc=default&token=${token}`).catch(() => undefined);
+      if (v.ws.readyState === WebSocket.OPEN) v.ws.send(STEP1);
+    }, 50);
     try {
       await vi.waitFor(() => expect(host.share.status().stopped).toBe("timeout"), { timeout: 4000 });
     } finally {
@@ -354,6 +362,36 @@ describe("viewer limits (finding 3)", () => {
     await vi.waitFor(() => expect(extra.closed()).toBe(1013));
     expect(open.every((v) => v.ws.readyState === WebSocket.OPEN)).toBe(true);
     expect(host.share.viewers).toBe(50);
+  });
+
+  it("closes a viewer socket with more than 2 MiB unsent, an editor socket only above 16 MiB", () => {
+    const mk = () =>
+      Object.assign(new EventEmitter(), {
+        readyState: 1,
+        bufferedAmount: 0,
+        binaryType: "",
+        terminated: false,
+        send(_m: unknown, cb?: (e?: Error) => void) {
+          cb?.();
+        },
+        ping() {},
+        close() {},
+        terminate() {
+          this.terminated = true;
+        },
+      });
+    const doc = new SyncDoc(new Y.Doc());
+    const viewer = mk();
+    const editor = mk();
+    doc.connect(viewer as never, undefined, { readOnly: true });
+    doc.connect(editor as never);
+    viewer.bufferedAmount = MAX_BUFFERED_VIEWER + 1;
+    editor.bufferedAmount = MAX_BUFFERED_VIEWER + 1;
+    doc.ydoc.getMap("m").set("a", 1);
+    expect(viewer.terminated).toBe(true);
+    expect(editor.terminated).toBe(false);
+    expect(MAX_BUFFERED_VIEWER).toBe(2 * 1024 * 1024);
+    doc.destroy();
   });
 
   it("closes any socket with more than 16 MiB unsent", () => {

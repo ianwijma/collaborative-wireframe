@@ -87,8 +87,6 @@ export interface PublicListenerOptions {
   /** the share token (not the main token) */
   token: string;
   sync(): SyncDoc | undefined;
-  /** called for every request and every viewer message (resets the timer) */
-  touch(): void;
 }
 
 /** Binds 127.0.0.1 only, on a free port. */
@@ -107,8 +105,7 @@ export async function startPublicListener(o: PublicListenerOptions): Promise<Pub
         // the page itself needs the share token; every other path (/api, /rpc, /ctl, ...) does not exist here
         if (path !== "/") return plain(res, 404, "not found");
         if (!tokenOk(url.searchParams.get("token"), o.token)) return plain(res, 403, "forbidden");
-        // only a request that carries the share token keeps the link alive: scanners must not
-        o.touch();
+        // viewer activity never resets the timer (D99)
         await serveStatic(root, "/", req, res);
       } catch {
         if (!res.headersSent) plain(res, 500, "server error");
@@ -139,11 +136,9 @@ export async function startPublicListener(o: PublicListenerOptions): Promise<Pub
     if (docId !== o.docId) return refuseUpgrade(socket, 404, "Not Found");
     const sync = o.sync();
     if (!sync) return refuseUpgrade(socket, 404, "Not Found");
-    o.touch(); // the share token was valid
     wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
       // too many viewers: the socket is accepted and closed with 1013 ("try again later")
       if (wss.clients.size > MAX_VIEWERS) return ws.close(1013, "too many viewers");
-      ws.on("message", () => o.touch());
       sync.connect(ws, undefined, { readOnly: true });
     });
   });
@@ -301,7 +296,6 @@ export class Share {
         docId,
         token: live.token,
         sync: () => this.opts.target.sync(docId),
-        touch: () => this.touch(),
       });
       if (stale()) {
         await live.listener.close();

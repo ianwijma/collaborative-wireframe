@@ -518,7 +518,42 @@ test("share: the viewer sees the canvas, cannot edit, and the two tokens stay on
   }
 });
 
-test("share: not installed shows the install hint", async ({ browser }, testInfo) => {
+test("phone: one finger pans the board in the viewer", async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== "phone", "one-finger touch pan is for the phone viewport");
+  const app = await openApp(browser, testInfo);
+  try {
+    const { localUrl } = await startShare(app);
+    const vctx = await browser.newContext({ ...testInfo.project.use });
+    try {
+      const v = await vctx.newPage();
+      await v.goto(localUrl);
+      await expect(art(v)).toBeVisible();
+      for (let i = 0; i < 6; i++) await v.getByRole("button", { name: "Zoom in" }).click();
+      const sc = v.getByTestId("canvas-scroller");
+      const max = await sc.evaluate((el) => el.scrollWidth - el.clientWidth);
+      expect(max).toBeGreaterThan(100);
+      await sc.evaluate((el) => {
+        el.scrollLeft = 0;
+        el.scrollTop = 0;
+      });
+      const box = (await sc.boundingBox())!;
+      const x0 = box.x + box.width * 0.8;
+      const y = box.y + box.height * 0.5;
+      const cdp = await vctx.newCDPSession(v);
+      const send = (type: string, x: number) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 1 }] });
+      await send("touchStart", x0);
+      for (let i = 1; i <= 12; i++) await send("touchMove", x0 - i * 15);
+      await send("touchEnd", 0);
+      await expect.poll(() => sc.evaluate((el) => el.scrollLeft)).toBeGreaterThan(40);
+    } finally {
+      await vctx.close();
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test("share: not installed shows the install hint",async ({ browser }, testInfo) => {
   // a path that does not exist: the spawn fails with ENOENT; the real tailscale is never looked up
   const app = await openApp(browser, testInfo, { tsPath: "/nonexistent/cw-fake-tailscale-missing" });
   try {

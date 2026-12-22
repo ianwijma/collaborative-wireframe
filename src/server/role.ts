@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -79,57 +80,63 @@ export function readHostInfo(home: string): HostInfo | undefined {
   }
 }
 
-/** A lock older than this whose pid answers no host is a crashed host's lock under a reused pid. */
-const STALE_LOCK_MS = 15_000;
+/** Slack for the clock resolution of process start times (btime / `ps lstart` are whole seconds). */
+const START_SLACK_MS = 2000;
 
-/** Does a cw host with this secret accept a `/ctl` connection on `info.port`? */
-function ctlAnswers(info: HostInfo, ms: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    let done = false;
-    const ws = new WebSocket(`ws://127.0.0.1:${info.port}/ctl`, { headers: { "x-cw-secret": info.rpcSecret }, handshakeTimeout: ms });
-    const finish = (ok: boolean): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(t);
-      try {
-        ws.terminate();
-      } catch {
-        // gone
-      }
-      resolve(ok);
-    };
-    const t = setTimeout(() => finish(false), ms);
-    ws.on("open", () => finish(true));
-    ws.on("error", () => finish(false));
-    ws.on("unexpected-response", () => finish(false));
-  });
+let clkTck: number | undefined;
+function clockTicks(): number {
+  if (clkTck === undefined) {
+    clkTck = 100;
+    try {
+      const n = Number.parseInt(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8", timeout: 2000 }).trim(), 10);
+      if (Number.isFinite(n) && n > 0) clkTck = n;
+    } catch {
+      // the usual 100
+    }
+  }
+  return clkTck;
 }
 
-/**
- * The pid in `host.lock` when the lock is stale although that pid is alive (OQ: a host crashed and its pid was
- * reused): the lock file is older than 15 s AND for `answerMs` no host answers for that pid (host.json missing,
- * another pid, or the `/ctl` handshake with its secret fails). A healthy host answers at once. Otherwise undefined.
- */
-export async function staleLockPid(
-  home: string,
-  o: { minAgeMs?: number; answerMs?: number; isAlive?: (pid: number) => boolean } = {},
-): Promise<number | undefined> {
-  const pid = readLockPid(home);
-  if (pid === undefined || pid === process.pid || !(o.isAlive ?? pidAlive)(pid)) return undefined; // a dead pid is taken over anyway
+/** When the process `pid` started (ms since the epoch), or undefined when this platform cannot tell. */
+export function processStartMs(pid: number): number | undefined {
   try {
-    if (Date.now() - statSync(lockFile(home)).mtimeMs < (o.minAgeMs ?? STALE_LOCK_MS)) return undefined;
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // `comm` may hold spaces and parens: the fields after the last ")" start at field 3, so starttime (22) is index 19
+      const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+      const btime = /^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1];
+      if (!Number.isFinite(ticks) || btime === undefined) return undefined;
+      return Number(btime) * 1000 + (ticks / clockTicks()) * 1000;
+    }
+    if (process.platform === "win32") return undefined;
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 }).trim();
+    const t = Date.parse(out);
+    return Number.isFinite(t) ? t : undefined;
   } catch {
     return undefined;
   }
-  const answerMs = o.answerMs ?? 5000;
-  const t0 = Date.now();
-  while (Date.now() - t0 < answerMs) {
-    if (readLockPid(home) !== pid) return undefined; // the lock changed hands meanwhile
-    const info = readHostInfo(home);
-    if (info && info.pid === pid && (await ctlAnswers(info, 1000))) return undefined;
-    await sleep(200);
+}
+
+/**
+ * The pid in `host.lock` when the lock is stale although that pid is alive (a host crashed and its pid was reused):
+ * a process that started AFTER the lock file was written cannot be the one that wrote it. A pid that started before
+ * is live, however slow it is (a long export, a slow /ctl handshake); an unknown start time counts as live.
+ */
+export async function staleLockPid(
+  home: string,
+  o: { isAlive?: (pid: number) => boolean; startMs?: (pid: number) => number | undefined; slackMs?: number } = {},
+): Promise<number | undefined> {
+  const pid = readLockPid(home);
+  if (pid === undefined || pid === process.pid || !(o.isAlive ?? pidAlive)(pid)) return undefined; // a dead pid is taken over anyway
+  let written: number;
+  try {
+    written = statSync(lockFile(home)).mtimeMs;
+  } catch {
+    return undefined;
   }
-  return readLockPid(home) === pid ? pid : undefined;
+  const started = (o.startMs ?? processStartMs)(pid);
+  if (started === undefined) return undefined;
+  return started > written + (o.slackMs ?? START_SLACK_MS) ? pid : undefined;
 }
 
 /** `host.json` only when its pid is the live holder of `host.lock`; anything else is stale and ignored. */
@@ -339,9 +346,15 @@ export class HostServices {
     ws.on("error", () => undefined);
   }
 
-  /** Tells every follower who the next host is. Returns that pid, or undefined when there is no live follower. */
-  async handover(isAlive: (pid: number) => boolean = pidAlive): Promise<number | undefined> {
-    const to = pickSuccessor(this.registered, isAlive);
+  /**
+   * Tells every follower who the next host is. `prefer`: the successor picked before the drain; it is kept while it is
+   * still registered and alive, otherwise one new pick is made. Returns the pid named (the one choice the caller uses
+   * for host.json too), or undefined when there is no live follower.
+   */
+  async handover(prefer?: number, isAlive: (pid: number) => boolean = pidAlive): Promise<number | undefined> {
+    const registered = this.registered;
+    const keep = prefer !== undefined && registered.some((f) => f.pid === prefer) && isAlive(prefer);
+    const to = keep ? prefer : pickSuccessor(registered, isAlive);
     if (to === undefined) return undefined;
     const msg = JSON.stringify({ type: "handover", to });
     await Promise.all(
@@ -737,11 +750,12 @@ export class CwNode {
       return;
     }
     const host = this.ctx.host;
-    const successor = this.services ? pickSuccessor(this.services.registered) : undefined;
+    let successor = this.services ? pickSuccessor(this.services.registered) : undefined;
     await host.runShutdownHooks(successor === undefined ? "exit" : "handover");
     // no new /rpc (503: the follower retries on the new host), let the running ones answer, then tell and close
     if (this.services) await this.services.drain();
-    if (this.services) await this.services.handover();
+    // followers may have changed during the drain: the one named in the message is the one host.json is kept for
+    if (this.services) successor = await this.services.handover(successor);
     this.local?.dispose();
     this.services?.dispose();
     await host.close().catch(() => undefined);

@@ -21,6 +21,8 @@ const PING_MS = 30_000;
 const WS_OPEN = 1;
 /** a socket with more than this unsent is closed (any role) */
 export const MAX_BUFFERED = 16 * 1024 * 1024;
+/** the same cap for a read-only (public viewer) socket */
+export const MAX_BUFFERED_VIEWER = 2 * 1024 * 1024;
 /** a read-only (public viewer) socket gets the full state at most this often */
 export const VIEWER_STEP1_GAP_MS = 2000;
 
@@ -116,7 +118,7 @@ export class SyncDoc {
   private send(ws: WebSocket, msg: Uint8Array): void {
     if (ws.readyState !== WS_OPEN) return void this.drop(ws);
     // a peer that does not read: no unbounded buffering on our side
-    if (ws.bufferedAmount > MAX_BUFFERED) {
+    if (ws.bufferedAmount > (this.readOnly.has(ws) ? MAX_BUFFERED_VIEWER : MAX_BUFFERED)) {
       this.drop(ws);
       try {
         ws.terminate();

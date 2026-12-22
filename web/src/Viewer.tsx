@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isOrphaned, pinNumbers } from "../../src/model/comments";
 import { artMargin, Canvas } from "./Canvas";
 import { CommentLayer } from "./Comments";
@@ -80,20 +80,7 @@ export function Viewer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [anchorTick]);
 
-  // one finger drags the page along (the canvas overlay keeps two-finger pinch and pan for itself)
-  const fingers = useRef(new Map<number, Point>());
-  const pan = (e: PointerEvent<HTMLElement>, kind: "down" | "move" | "up") => {
-    if (e.pointerType === "mouse") return;
-    const scroller = areaRef.current;
-    const pts = fingers.current;
-    if (kind === "up") return void pts.delete(e.pointerId);
-    const prev = pts.get(e.pointerId);
-    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (kind === "move" && prev && pts.size === 1 && scroller) {
-      scroller.scrollLeft -= e.clientX - prev.x;
-      scroller.scrollTop -= e.clientY - prev.y;
-    }
-  };
+  // one finger pans natively (`.viewer .overlay { touch-action: pan-x pan-y }`); the overlay handles the pinch
 
   const threads = view ? threadsFor(data.comments, view.screenId, view.variantId) : [];
   const pins = useMemo(() => pinNumbers(data.comments), [data.comments]);
@@ -237,10 +224,6 @@ export function Viewer() {
               className="canvas"
               ref={areaRef}
               data-testid="canvas-scroller"
-              onPointerDown={(e) => pan(e, "down")}
-              onPointerMove={(e) => pan(e, "move")}
-              onPointerUp={(e) => pan(e, "up")}
-              onPointerCancel={(e) => pan(e, "up")}
             >
               <div className="stage" style={{ padding: `${PAD + margin.y * zoom}px ${PAD + margin.x * zoom}px` }}>
                 {body}

@@ -41,7 +41,7 @@ Server `src/server/share.ts` + `src/server/tailscale.ts`:
 - **Public listener**: a second HTTP server on `127.0.0.1:0`, only for the Funnel. It serves the static app and `WS /sync/<doc>` for the **shared doc only**, with a fresh 24-byte **share token** (`token` query, `timingSafeEqual`). Viewer sockets are read-only: the server drops their sync updates and awareness. No `/api`, `/rpc`, `/ctl`; everything else 404. The main token is refused there. Headers on both listeners: `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` for HTML.
 - Funnel: spawn (no shell, argv array) `tailscale funnel --https=443 http://127.0.0.1:<publicPort>` in the foreground; ready when its output has `https://<name>.ts.net`; output mentioning that Funnel is not enabled → `not-allowed` with the enable link if printed; exit before ready or 20 s → `failed` with the last output line. Stop = SIGTERM the child (foreground Funnel removes its own config), close the public listener and all viewer sockets, drop the share token. Also on process exit.
 - Public URL `https://<dnsname>/?doc=<doc>&token=<shareToken>&view=1`.
-- Timer: 60 min (`CW_SHARE_TIMEOUT_MS`), reset by any request/WS message on the public listener or any update on the shared doc. Status `{state: off|starting|live|error, doc?, url?, expiresAt?, reason?, message?, stopped?: user|timeout|handover|error}`.
+- Timer: 60 min (`CW_SHARE_TIMEOUT_MS`), reset only by updates on the shared doc (D99); viewer requests and messages never reset it. Status `{state: off|starting|live|error, doc?, url?, expiresAt?, reason?, message?, stopped?: user|timeout|handover|error}`.
 - Handover: the old host stops the Funnel; the new host starts with `{state:off, stopped:"handover"}` (D61).
 - API (main token): `GET /api/share`, `POST /api/share/start {doc}`, `POST /api/share/stop`, `GET /api/net` → `[{kind: local|lan|tailscale, label, url}]` (Tailscale = 100.64.0.0/10 IPs and the MagicDNS name if known).
 
@@ -81,7 +81,7 @@ Unit tests `tests/share.test.ts` with a fake tailscale script (`tests/fixtures/f
 | OQ-88 | user | Public link access level. | View only, as wireframe 07 ("Nobody can edit"): its own token, one doc, read-only sync. |
 | OQ-89 | user | Where does the phone QR (LAN / Tailscale) live? | Desktop menu "Open on phone": address radios (LAN, Tailscale) + QR; full edit access. |
 | OQ-90 | user | "Share public link" on the phone menu? | Yes, last item. |
-| OQ-91 | user | What resets the 60 min timer (D59)? | Any edit on the shared doc, or any viewer request on the public link. |
+| OQ-91 | user | What resets the 60 min timer (D59)? | Only edits on the shared doc; viewer activity never does (D99). |
 | OQ-92 | user | What do viewers see? | Canvas, screen switch, zoom/pan, comment threads read-only; they don't show in presence. |
 | OQ-93 | user | Expiry text (wireframe 07 says 23 h). | "Expires in N min" live countdown from 60 min (D59). |
 | OQ-94 | tech | What the Funnel exposes. | A separate `127.0.0.1` public listener (share token only, view only), never the main port. |

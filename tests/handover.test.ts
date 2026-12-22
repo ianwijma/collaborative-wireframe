@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DocHost } from "../src/server/host.js";
 import { rpcAuthOk } from "../src/server/http.js";
 import { listenOnFreePort } from "../src/server/port.js";
-import { CwNode, HostServices, hostFile, liveHostInfo, pickSuccessor, readHostInfo, removeHostInfo, rpcPost, staleLockPid, writeHostInfo, type HostInfo } from "../src/server/role.js";
+import { CwNode, HostServices, hostFile, liveHostInfo, pickSuccessor, processStartMs, readHostInfo, removeHostInfo, rpcPost, staleLockPid, writeHostInfo, type HostInfo } from "../src/server/role.js";
 import { Store, secureHome, takeLock } from "../src/store/db.js";
 
 const closers: Array<() => unknown> = [];
@@ -238,6 +238,37 @@ describe("rpc auth", () => {
     expect(a.got).toEqual([{ type: "handover", to: 1 }]);
     expect(b.got).toEqual([{ type: "handover", to: 1 }]);
   });
+
+  it("names the successor picked before the drain, and re-picks once when it left (finding 4)", async () => {
+    const { port, secret, services } = await startHost();
+    const connect = (pid: number, startedAt: number): Promise<{ ws: WebSocket; got: Array<Record<string, unknown>> }> =>
+      new Promise((resolve) => {
+        const got: Array<Record<string, unknown>> = [];
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ctl`, { headers: { "x-cw-secret": secret } });
+        ws.on("message", (raw) => got.push(JSON.parse(raw.toString())));
+        ws.on("open", () => {
+          ws.send(JSON.stringify({ type: "hello", pid, startedAt, sessionId: `s${pid}`, clientName: "x" }));
+          resolve({ ws, got });
+        });
+        closers.push(() => ws.close());
+      });
+    const a = await connect(process.ppid, 200);
+    const b = await connect(1, 100);
+    for (let i = 0; i < 50 && services.registered.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    // an older follower joined during the drain, but the one picked first stays the choice
+    expect(await services.handover(process.ppid)).toBe(process.ppid);
+    for (let i = 0; i < 50 && (a.got.length === 0 || b.got.length === 0); i++) await new Promise((r) => setTimeout(r, 20));
+    expect(a.got).toEqual([{ type: "handover", to: process.ppid }]);
+    expect(b.got).toEqual([{ type: "handover", to: process.ppid }]);
+    // the picked successor disconnected: one new pick, and that pid is returned (host.json is kept for it)
+    a.ws.close();
+    for (let i = 0; i < 50 && services.registered.length > 1; i++) await new Promise((r) => setTimeout(r, 20));
+    expect(await services.handover(process.ppid)).toBe(1);
+    // nobody left: undefined, so host.json may go
+    b.ws.close();
+    for (let i = 0; i < 50 && services.registered.length > 0; i++) await new Promise((r) => setTimeout(r, 20));
+    expect(await services.handover(1)).toBeUndefined();
+  });
 });
 
 // --- security review fixes ---
@@ -246,39 +277,39 @@ const OLD = new Date(Date.now() - 60_000);
 
 describe("stale lock under a reused pid (finding 4)", () => {
   // process.ppid is a live pid that is no cw host
-  it("a lock older than 15 s whose pid answers no host is stale, and takeLock honours it", async () => {
+  it("a pid that started AFTER the lock was written is stale, one that started before is live (finding 2)", async () => {
     const home = tmp();
     const lock = join(home, "host.lock");
     writeFileSync(lock, String(process.ppid));
-    expect(await staleLockPid(home, { answerMs: 300 })).toBeUndefined(); // young lock
+    const written = statSync(lock).mtimeMs;
+    expect(await staleLockPid(home, { startMs: () => written - 60_000 })).toBeUndefined(); // started before: the holder
+    expect(await staleLockPid(home, { startMs: () => written + 1000 })).toBeUndefined(); // within the 2 s slack
+    expect(await staleLockPid(home, { startMs: () => written + 5000 })).toBe(process.ppid); // started after: a reused pid
+    expect(await staleLockPid(home, { startMs: () => undefined })).toBeUndefined(); // unknown start time: live
+    expect(await staleLockPid(home, { startMs: () => written + 5000, isAlive: () => false })).toBeUndefined(); // dead: takeLock handles it
+    // a live host with a slow /ctl handshake and no host.json is never stale by silence
     utimesSync(lock, OLD, OLD);
-    expect(await staleLockPid(home, { answerMs: 300 })).toBe(process.ppid); // no host.json
-    writeHostInfo(home, info({ pid: process.ppid + 1 }));
-    expect(await staleLockPid(home, { answerMs: 300 })).toBe(process.ppid); // host.json of another pid
-    writeHostInfo(home, info({ pid: process.ppid, port: 1 }));
-    expect(await staleLockPid(home, { answerMs: 300 })).toBe(process.ppid); // nothing answers on its port
-    expect(await staleLockPid(home, { answerMs: 300, isAlive: () => false })).toBeUndefined(); // dead: takeLock handles it
+    expect(await staleLockPid(home, { startMs: () => OLD.getTime() - 60_000 })).toBeUndefined();
+    // the real start time of a live process is before a lock it wrote now
+    expect(processStartMs(process.pid)).toBeLessThan(Date.now() + 2000);
+    expect(processStartMs(process.pid)).toBeGreaterThan(Date.now() - 24 * 3600_000);
+    writeFileSync(lock, String(process.ppid));
+    expect(await staleLockPid(home)).toBeUndefined(); // the real parent started before this lock
     // without the verdict the live pid keeps the lock; with it the lock is taken
     expect(takeLock(lock)).toBe(false);
     expect(takeLock(lock, { stalePid: process.ppid })).toBe(true);
     expect(readFileSync(lock, "utf8")).toBe(String(process.pid));
   });
 
-  it("a host that answers /ctl with its secret keeps its old lock", async () => {
+  it("a failed store open gives the stale holder's pid back and returns no store (finding 2b)", () => {
     const home = tmp();
-    const secret = "s".repeat(43);
-    let host!: DocHost;
-    const services = new HostServices(() => host, secret);
-    host = new DocHost({ port: 0, bindHost: "127.0.0.1", token: "t".repeat(32), rpc: services.routes() });
-    closers.push(() => host.close());
-    const http = await host.ensureServer();
     const lock = join(home, "host.lock");
-    writeFileSync(lock, String(process.ppid));
-    utimesSync(lock, OLD, OLD);
-    writeHostInfo(home, info({ pid: process.ppid, port: http.port, rpcSecret: secret }));
-    expect(await staleLockPid(home, { answerMs: 1500 })).toBeUndefined();
-    writeHostInfo(home, info({ pid: process.ppid, port: http.port, rpcSecret: "wrong" }));
-    expect(await staleLockPid(home, { answerMs: 600 })).toBe(process.ppid); // not our secret: not a cw host we know
+    const first = Store.tryOpen({ home })!; // holds cw.db exclusively
+    closers.push(() => first.close());
+    writeFileSync(lock, String(process.ppid)); // pretend the lock names another (live) pid
+    const second = Store.tryOpen({ home, stalePid: process.ppid }); // takes the lock, "database is locked", gives it back
+    expect(second).toBeUndefined();
+    expect(readFileSync(lock, "utf8")).toBe(String(process.ppid));
   });
 
   it("Store.tryOpen takes over only with the verdict", () => {
