@@ -101,5 +101,10 @@ Note (2026-12-21): D9–D29 are now written into docs/spec-v1.md (storage schema
 | 90 | (OQ-57) Screen rename/duplicate/reorder/delete on board cards and in the top-bar switcher (⋯ per row). | plan-m4 |
 | 91 | (OQ-66) Parts are inserted from a "Parts" group at the end of the Elements panel; no "make part from selection" in M4. | plan-m4 |
 | 92 | (lead, OQ-54/55/58/60/61/62/64/67) Technical defaults of plan-m4 accepted as written: `recommended` flag, `.wf` drawer on the right (06) / sheet on phone, fixed-size part instances, part addressing, `write_wf` instance matching, base rules for structure deletes, letter variant names, `variant:"*"`. | plan-m4 |
+| 93 | (OQ-71) Undo covers element edits only; screen/variant/part changes and comments are not undoable (use the timeline). | plan-m5 |
+| 94 | (OQ-73) Timeline restore in the UI covers the current screen/variant only. | plan-m5 |
+| 95 | (OQ-74) Automatic checkpoints are hidden in the timeline UI. | plan-m5 |
+| 96 | (OQ-77) Redo is lost on restart; undo survives. | plan-m5 |
+| 97 | (lead) Other plan-m5 defaults accepted as written: OQ-68–70, 72, 75, 76, 78–87. | plan-m5 |
 
 Note (2026-12-21): D40–D47 written into docs/spec-v1.md; D42 and D45 are listed under "Approved requests" in docs/iw-requirements.md.
