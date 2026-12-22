@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -8,12 +9,13 @@ import * as Y from "yjs";
 import { clientSlug, originOf } from "../src/mcp/context.js";
 import { createContext, createMcpServer } from "../src/mcp/server.js";
 import { editElements } from "../src/mcp/tools/edit-elements.js";
+import { readCanvas } from "../src/mcp/tools/read-canvas.js";
 import { getVariant, getVariantElements, listElements, plainToElement } from "../src/model/doc.js";
 import { addScreen } from "../src/model/doc.js";
 import { createPart, createVariant, listScreens, renameScreen } from "../src/model/structure.js";
 import type { Element } from "../src/model/types.js";
 import { DocHost, isValidDocName, type HostedDoc } from "../src/server/host.js";
-import { LOCAL_OWNER, NotUndoable, ORIGIN_KINDS, SCHEMA_VERSION, Store } from "../src/store/db.js";
+import { LOCAL_OWNER, NotUndoable, ORIGIN_KINDS, SCHEMA_VERSION, Store, takeLock } from "../src/store/db.js";
 import { generateFor } from "../src/wf/generate.js";
 
 const dirs: string[] = [];
@@ -263,10 +265,10 @@ describe("coalescing", () => {
     doc.flush();
     const meta = store.getDoc("d")!;
     const entries = store.listTimeline(meta.id).reverse();
+    // Claude's call does not split Ana's burst: every author has an entry of their own (entries interleave in seq)
     expect(entries.map((e) => [e.authorId, e.originKind, e.summary, e.fromSeq, e.toSeq])).toEqual([
-      ["human:ana", "edit", null, 1, 1],
+      ["human:ana", "edit", null, 1, 4],
       ["llm:claude", "llm_edit", "Move things", 2, 3],
-      ["human:ana", "edit", null, 4, 4],
     ]);
     // the live entry keeps the before/after of the element
     const live = doc.rec.getEntry(2)!;
@@ -306,6 +308,7 @@ describe("write-behind and replay", () => {
     const { screen } = main(docA);
     addEl(docA, el("e1"), "human:ana"); // seq 1, entry 1
     setX(docA, "e1", 20, "llm:claude"); // seq 2, entry 2
+    docA.rec.closeEntry("human:ana");
     setX(docA, "e1", 30, "human:ana"); // seq 3, entry 3
     docA.flush();
     const id = a.store.getDoc("d")!.id;
@@ -412,6 +415,61 @@ describe("compaction", () => {
     expect(state(12)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     // nothing to do below the thresholds
     expect(store.compact(id)).toBeNull();
+  });
+
+  /** 12 rows, two authors, entries that interleave: Ana 1 = seq 1,3,5,7; Bob 2 = seq 2,4,6,8; Ana 3 = seq 9,10; Bob 4 = seq 11,12. */
+  function interleaved(store: Store): { id: string; keys: (n: number) => number[] } {
+    store.upsertUser({ id: "human:ana", kind: "human", displayName: "Ana" });
+    store.upsertUser({ id: "human:bob", kind: "human", displayName: "Bob" });
+    const y = new Y.Doc();
+    const doc = store.createDoc({ name: "d", baseState: Y.encodeStateAsUpdate(y) });
+    const ups: Uint8Array[] = [];
+    y.on("update", (u: Uint8Array) => ups.push(u));
+    const plan: Array<[number, string, number]> = [
+      [1, "human:ana", 1], [2, "human:bob", 2], [1, "human:ana", 3], [2, "human:bob", 4], [1, "human:ana", 5], [2, "human:bob", 6],
+      [1, "human:ana", 7], [2, "human:bob", 8], [3, "human:ana", 9], [3, "human:ana", 10], [4, "human:bob", 11], [4, "human:bob", 12],
+    ];
+    const from = new Map<number, number>();
+    for (const [entry, author, seq] of plan) {
+      y.getMap("m").set(`k${seq}`, seq);
+      if (!from.has(entry)) from.set(entry, seq);
+      store.appendUpdate({
+        docId: doc.id,
+        seq,
+        update: ups[seq - 1]!,
+        authorId: author,
+        originKind: "edit",
+        sessionId: null,
+        at: 1000 + seq,
+        entry: { entry, authorId: author, originKind: "edit", at: 1000 + entry, screenId: null, variantId: null, summary: null, fromSeq: from.get(entry)! },
+      });
+    }
+    store.writeBehind({ docId: doc.id, upToSeq: 12, ops: [], entryElements: [] });
+    return { id: doc.id, keys: (n) => [...store.rebuildAt(doc.id, n).getMap("m").keys()].map((k) => Number(k.slice(1))).sort((a, b) => a - b) };
+  }
+
+  it("never cuts inside an entry, also when entries of different authors interleave", () => {
+    // by count the cutoff is 6, inside entries 1 (1-7) and 2 (2-8): nothing can be compacted
+    const wide = new Store(":memory:", { compaction: { maxRows: 5, keepRows: 6, keepAgeMs: 0, maxAgeMs: 10 ** 12 } });
+    closers.push(() => wide.close());
+    const w = interleaved(wide);
+    expect(wide.compact(w.id)).toBeNull();
+    expect(wide.updatesAfter(w.id, 0)).toHaveLength(12);
+    expect(wide.getDocById(w.id)).toMatchObject({ compactedThrough: 0 });
+
+    // by count the cutoff is 9, inside entry 3 (9-10): it moves below that entry, to 8 where entries 1 and 2 end
+    const store = new Store(":memory:", { compaction: { maxRows: 5, keepRows: 3, keepAgeMs: 0, maxAgeMs: 10 ** 12 } });
+    closers.push(() => store.close());
+    const { id, keys } = interleaved(store);
+    expect(store.compact(id)).toBe(8);
+    expect(store.updatesAfter(id, 0).map((r) => r.seq)).toEqual([9, 10, 11, 12]);
+    expect(keys(8)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    // no entry spans the cutoff
+    const spanning = store.listTimeline(id).filter((e) => e.fromSeq <= 8 && e.toSeq > 8);
+    expect(spanning).toEqual([]);
+    // the entries still in reach can be rebuilt from their start
+    expect(store.rebuildAt(id, 8)).toBeDefined();
+    expect(() => store.rebuildAt(id, 7)).toThrow(NotUndoable);
   });
 
   it("does nothing below the thresholds and with a young history", () => {
@@ -644,6 +702,172 @@ describe("lock fallback", () => {
     closers.push(() => store.close());
     expect(store.warning).toBeUndefined();
     expect(readFileSync(join(home, "host.lock"), "utf8")).toBe(String(process.pid));
+  });
+
+  it("two processes taking over the same stale lock: only one wins", () => {
+    const home = tmp();
+    mkdirSync(home, { recursive: true });
+    const lock = join(home, "host.lock");
+    writeFileSync(lock, "2147483000");
+    // we read the stale lock; before we move it, another process takes over and holds a live lock
+    const other = String(process.ppid);
+    const mine = takeLock(lock, {
+      afterRead: () => {
+        rmSync(lock);
+        writeFileSync(lock, other);
+      },
+    });
+    expect(mine).toBe(false);
+    // the winner's lock is untouched and no stale-lock leftovers remain
+    expect(readFileSync(lock, "utf8")).toBe(other);
+    expect(readdirSync(home)).toEqual(["host.lock"]);
+  });
+
+  it("a gone stale lock is created by the taker", () => {
+    const home = tmp();
+    mkdirSync(home, { recursive: true });
+    const lock = join(home, "host.lock");
+    writeFileSync(lock, "2147483000");
+    expect(takeLock(lock, { afterRead: () => rmSync(lock) })).toBe(true);
+    expect(readFileSync(lock, "utf8")).toBe(String(process.pid));
+    rmSync(lock);
+  });
+});
+
+describe("newer schema", () => {
+  it("refuses a cw.db written by a newer cw, and Store.open releases the lock", () => {
+    const home = tmp();
+    mkdirSync(home, { recursive: true });
+    const file = join(home, "cw.db");
+    const raw = new DatabaseSync(file);
+    raw.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 4}`);
+    raw.close();
+    expect(() => new Store(file)).toThrow(/written by a newer cw \(schema v5\); update cw/);
+    expect(() => Store.open({ home })).toThrow(/newer cw/);
+    expect(existsSync(join(home, "host.lock"))).toBe(false);
+    // the file was not touched
+    const again = new DatabaseSync(file);
+    expect((again.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(SCHEMA_VERSION + 4);
+    again.close();
+  });
+});
+
+describe("base is durable (D11)", () => {
+  it("the seq handed out as `base` is on disk: a new store on the same file has last_seq >= base without a close", () => {
+    const dir = tmp();
+    const a = fileHost(dir);
+    closers.push(() => shut(a));
+    const doc = a.host.ensureDoc("d");
+    addEl(doc, el("e1"), "human:ana");
+    setX(doc, "e1", 40, "human:ana");
+    const base = doc.baseSeq;
+    expect(base).toBe(doc.seq);
+    // nothing else was flushed: read the file as a second process would after a crash
+    const raw = new DatabaseSync(join(dir, "cw.db"));
+    const last = (raw.prepare("SELECT last_seq FROM docs WHERE name = 'd'").get() as { last_seq: number }).last_seq;
+    raw.close();
+    expect(last).toBeGreaterThanOrEqual(base);
+  });
+
+  it("read_canvas returns a flushed base", async () => {
+    const dir = tmp();
+    const store = new Store(join(dir, "cw.db"), { home: dir });
+    const ctx = createContext({ store, mirror: false });
+    closers.push(async () => {
+      await ctx.host.close();
+      store.close();
+    });
+    const doc = ctx.host.ensureDoc("default");
+    ctx.activeDoc = "default";
+    addEl(doc, el("e1"), "human:ana");
+    const res = readCanvas(ctx, {});
+    const raw = new DatabaseSync(join(dir, "cw.db"));
+    const last = (raw.prepare("SELECT last_seq FROM docs WHERE name = 'default'").get() as { last_seq: number }).last_seq;
+    raw.close();
+    expect(last).toBeGreaterThanOrEqual(res.base);
+  });
+});
+
+describe("mirror import: 3-way merge", () => {
+  function mirrored(dir: string): { store: Store; host: DocHost; doc: HostedDoc; mdir: string } {
+    const store = new Store(join(dir, "cw.db"), { home: dir });
+    const host = new DocHost({ store, mirrorWatch: false, mirrorDebounceMs: 5 });
+    const doc = host.ensureDoc("d");
+    return { store, host, doc, mdir: join(dir, "mirrors", "d") };
+  }
+  const labels = (doc: HostedDoc): Array<[string, string | undefined, number]> => {
+    const { screen, variant } = main(doc);
+    return listElements(getVariantElements(getVariant(doc.ydoc, screen, variant)!)).map((e) => [e.id, e.props.label, e.x]);
+  };
+  /** two buttons, written to the mirror, then the file edited outside the app (e1 renamed) */
+  function edited(dir: string): { m: ReturnType<typeof mirrored>; path: string } {
+    const m = mirrored(dir);
+    closers.push(() => shut(m));
+    addEl(m.doc, el("e1"), "human:ana");
+    addEl(m.doc, el("e2", 200), "human:ana");
+    m.doc.mirror!.writeNow();
+    const path = join(m.mdir, "screen-1.wf");
+    writeFileSync(path, readFileSync(path, "utf8").replace("e1", "Renamed1"));
+    m.doc.mirror!.check();
+    expect(m.doc.mirrorChanged().map((c) => c.path)).toEqual([path]);
+    return { m, path };
+  }
+
+  it("applies only the file's own changes: an edit made in the app since stays", () => {
+    const { m, path } = edited(tmp());
+    setX(m.doc, "e2", 300, "human:bob");
+    expect(m.doc.importMirror(path, "ana")).toEqual({ ok: true });
+    expect(labels(m.doc)).toEqual([
+      ["e1", "Renamed1", 10],
+      ["e2", "e2", 300],
+    ]);
+    expect(m.doc.mirrorChanged()).toEqual([]);
+  });
+
+  it("an element changed in the app since is skipped and reported", () => {
+    const { m, path } = edited(tmp());
+    setX(m.doc, "e1", 50, "human:bob");
+    const r = m.doc.importMirror(path, "ana");
+    expect(r).toMatchObject({ ok: true, merged: { skipped: [{ id: "e1" }] } });
+    expect(labels(m.doc)).toEqual([
+      ["e1", "e1", 50],
+      ["e2", "e2", 200],
+    ]);
+  });
+
+  it("a compacted base needs a confirm; force replaces with the whole file", () => {
+    const { m, path } = edited(tmp());
+    setX(m.doc, "e2", 300, "human:bob");
+    m.doc.flush();
+    m.store.db.exec(`UPDATE docs SET compacted_through = ${m.doc.seq}`);
+    const r = m.doc.importMirror(path, "ana");
+    expect(r).toMatchObject({ ok: false, needsConfirm: true });
+    expect((r as { error: string }).error).toMatch(/compacted/);
+    // nothing was applied
+    expect(labels(m.doc)).toEqual([
+      ["e1", "e1", 10],
+      ["e2", "e2", 300],
+    ]);
+    expect(m.doc.mirrorChanged()).toHaveLength(1);
+    expect(m.doc.importMirror(path, "ana", true)).toEqual({ ok: true });
+    expect(labels(m.doc).map((l) => l[1])).toEqual(["Renamed1", "e2"]);
+  });
+
+  it("renaming a screen keeps a file that was edited outside the app, listed as changed", () => {
+    const { m, path } = edited(tmp());
+    const { screen } = main(m.doc);
+    const edit = readFileSync(path, "utf8");
+    renameScreen(m.doc.ydoc, screen, "Home", "human:ana");
+    m.doc.mirror!.writeNow();
+    // the edited file stays untouched, the renamed screen writes its new path
+    expect(readFileSync(path, "utf8")).toBe(edit);
+    expect(readFileSync(join(m.mdir, "home.wf"), "utf8")).toBe(generateFor(m.doc.ydoc, screen, "main").text);
+    expect(m.doc.mirrorChanged()).toEqual([{ screen, variant: "main", path }]);
+    // a later check and write keep it
+    m.doc.mirror!.check();
+    m.doc.mirror!.writeNow();
+    expect(readFileSync(path, "utf8")).toBe(edit);
+    expect(m.doc.mirrorChanged().map((c) => c.path)).toEqual([path]);
   });
 });
 

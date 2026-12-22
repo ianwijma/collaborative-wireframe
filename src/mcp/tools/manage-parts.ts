@@ -114,6 +114,6 @@ function managePartsBody(
     ...(instance !== undefined ? { instance } : {}),
     ...(removed !== undefined ? { removed_instances: removed } : {}),
     parts: listParts(ydoc).map((p) => ({ id: p.id, name: p.name, size: canvasSize(p.canvas), usedBy: p.usedBy.length })),
-    base: doc.seq,
+    base: doc.baseSeq,
   };
 }

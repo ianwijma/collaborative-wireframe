@@ -133,7 +133,7 @@ export function createApi(host: DocHost): ApiHandler {
           const user = userOf(b.user);
           const file = strOf(b.path, "path");
           if (b.action === "import") {
-            const r = doc.importMirror(file, user);
+            const r = doc.importMirror(file, user, b.force === true);
             return json(res, 200, r);
           }
           if (b.action === "ignore") return json(res, 200, { ok: doc.ignoreMirror(file) });

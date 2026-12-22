@@ -128,7 +128,7 @@ function suggestBody(
         if (e instanceof HumanEditedError) throw new Error(`nothing was stored; ${e.message}`);
         throw e;
       }
-      if (!r.ok) return { ok: false, base: doc.seq, diagnostics: r.diagnostics, formatted: r.formatted };
+      if (!r.ok) return { ok: false, base: doc.baseSeq, diagnostics: r.diagnostics, formatted: r.formatted };
       const scratchVariant = getVariant(scratch, t.screenId, t.variantId)!;
       if (JSON.stringify(getVariantCanvas(scratchVariant)) !== JSON.stringify(getVariantCanvas(t.variant))) {
         throw new Error("suggestions can't change the canvas size or style; use write_wf for that");

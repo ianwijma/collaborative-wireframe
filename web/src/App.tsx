@@ -130,6 +130,7 @@ export function App() {
   const previewFor = previewData && previewData.key === previewKey ? previewData : undefined;
   const timelineOpen = side === "timeline";
 
+  const [mirrorConfirm, setMirrorConfirm] = useState<{ path: string; message: string } | null>(null);
   const runHistory = (fn: (s: NonNullable<typeof session>, user: string) => Promise<unknown>) => {
     if (!session || !profile || busyRef.current) return;
     busyRef.current = true;
@@ -154,7 +155,12 @@ export function App() {
     runHistory((s, u) => postRestore(s, u, target, screenId, variantId));
     setPreview(null);
   };
-  const doMirror = (path: string, action: "import" | "ignore") => runHistory((s, u) => postMirror(s, u, path, action));
+  const doMirror = (path: string, action: "import" | "ignore", force = false) =>
+    runHistory(async (s, u) => {
+      const r = await postMirror(s, u, path, action, force);
+      setMirrorConfirm(r.needsConfirm ? { path, message: r.error ?? "The file cannot be merged." } : null);
+      return r;
+    });
 
   useEffect(() => {
     if (!session || !preview || !view || !previewKey) return;
@@ -676,7 +682,13 @@ export function App() {
         )}
         <div className="canvas-wrap">
           <ListeningBanner peers={peers} comments={data.comments} />
-          <MirrorBanner changes={history?.mirrorChanged ?? []} onChoose={doMirror} />
+          <MirrorBanner
+            changes={history?.mirrorChanged ?? []}
+            onChoose={(path, action) => doMirror(path, action)}
+            confirm={mirrorConfirm}
+            onForce={(path) => doMirror(path, "import", true)}
+            onCancel={() => setMirrorConfirm(null)}
+          />
           {view && curScreen && curScreen.variants.length >= 2 && (
             <VariantTabs
               screen={curScreen}

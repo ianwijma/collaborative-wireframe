@@ -112,6 +112,6 @@ function manageScreensBody(
     action: args.action,
     screen,
     screens: listScreens(ydoc).map((s) => ({ id: s.id, name: s.name, main: s.main, variants: s.variants.map((v) => ({ id: v.id, name: v.name })) })),
-    base: doc.seq,
+    base: doc.baseSeq,
   };
 }

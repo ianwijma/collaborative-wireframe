@@ -130,7 +130,7 @@ function describe(t: Target, format: "wf" | "elements", only?: Set<string>, comm
   const result: ReadCanvasResult = {
     screen: t.screenId,
     variant: t.variantId,
-    base: doc.seq,
+    base: doc.baseSeq,
     size: canvasSize(snap.canvas),
     elements: [...own, ...inlined].sort((a, b) => a.line - b.line),
     diagnostics: exposedDiagnostics(t, snap),
@@ -230,7 +230,7 @@ export function readAllVariants(ctx: ToolContext, args: Args): ReadAllVariantsRe
   const ordered = [main, ...ids.filter((id) => id !== main)];
   return {
     screen: first.screenId,
-    base: doc.seq,
+    base: doc.baseSeq,
     variants: ordered.map((v) => describe(resolveTarget(doc, first.screenId, v), args.format === "elements" ? "elements" : "wf")),
   };
 }

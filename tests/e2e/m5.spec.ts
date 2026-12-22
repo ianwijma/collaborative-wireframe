@@ -492,7 +492,9 @@ test("5: read_canvas png/svg (crop), export writes three formats, desktop/phone 
     expect(cropPng.meta.crop).toBeTruthy();
 
     // export: three formats to a temp dir
-    const dir = mkdtempSync(join(tmpdir(), "cw-export-"));
+    // export only writes inside the cw cwd or <CW_HOME>/exports
+    mkdirSync(join(s.home, "exports"), { recursive: true });
+    const dir = mkdtempSync(join(s.home, "exports", "cw-export-"));
     const wf = (await s.call("read_canvas", { format: "wf", screen: s.screen })).text as string;
     for (const format of ["wf", "svg", "png"] as const) {
       const res = await s.call("export", { format, screen: s.screen, path: dir });

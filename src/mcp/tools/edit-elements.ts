@@ -168,7 +168,7 @@ export function editElements(
     applied,
     rejected,
     newIds: res.addedIds.map((id) => exposeId(t, id)),
-    base: doc.seq,
+    base: doc.baseSeq,
     diagnostics: applied.length > 0 ? exposedDiagnostics(t, snapshot(t)) : [],
     ...(args.comment_id !== undefined && commentExists(doc.ydoc, args.comment_id) ? { comment_id: args.comment_id } : {}),
   };

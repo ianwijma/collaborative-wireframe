@@ -12,6 +12,7 @@ import {
   entryDiffLive,
   entryDiffRebuilt,
   history,
+  isUndone,
   listCheckpoints,
   listEntries,
   planUndo,
@@ -656,6 +657,177 @@ describe("review fixes (M5)", () => {
     setCanvas(doc, screen, "main", "human:ana", "h", 500);
     const plan = planUndo(currentState(doc), d);
     expect(plan.conflictsWithHuman).toBe(true);
+  });
+});
+
+describe("authorship per key, undone entries, interleaved entries", () => {
+  const sortedJson = (d: EntryDiff): string =>
+    JSON.stringify({ e: [...d.elements].sort(([a], [b]) => (a < b ? -1 : 1)), c: [...d.canvas].sort(([a], [b]) => (a < b ? -1 : 1)) });
+  const labelOf = (doc: HostedDoc, screen: string): unknown => read(doc, screen, "e1")!.props.label;
+  const withLabel = (label: string): Element => ({ ...el("e1"), props: { label, flags: [] } });
+
+  /** Ana's entry may interleave with Bob's: no entry is closed between the calls. */
+  const raw = (doc: HostedDoc, screen: string, who: string, key: string, v: unknown): void =>
+    doc.ydoc.transact(() => void elementsOf(doc, screen).get("e1")!.set(key, v), `human:${who}`);
+
+  it("Ana changes Save to Send and undoes; Bob types Send; Ana's next Undo keeps Bob's text (live)", () => {
+    const { host, doc, screen } = memory();
+    addEl(doc, screen, "ana", withLabel("Save"));
+    setLabel(doc, screen, "ana", "e1", "Send");
+    const sent = doc.rec.lastEntryNumber;
+    expect(undo(host, "d", ANA).ok).toBe(true);
+    expect(labelOf(doc, screen)).toBe("Save");
+    setLabel(doc, screen, "bob", "e1", "Send");
+    // authorship alone protects it: the planner would revert the key (it holds Ana's value again) if Bob were not another author
+    const plan = planUndo(currentState(doc), entryDiffLive(doc, sent)!);
+    expect(plan.writes).toEqual([]);
+    expect(plan.skipped).toEqual([expect.objectContaining({ id: "e1", keys: ["props.label"] })]);
+    // and the entry is passed over (it was undone); the add of the element is Bob's now too
+    expect(isUndone(doc, sent)).toBe(true);
+    const again = undo(host, "d", ANA);
+    expect(again.ok).toBe(false);
+    expect(labelOf(doc, screen)).toBe("Send");
+    expect(read(doc, screen, "e1")).toBeDefined();
+  });
+
+  it("the same after a restart: 'already undone' comes from the stored undo rows, the rest from the rebuilt diffs", async () => {
+    const dir = tmp();
+    const a = fileHost(dir);
+    const docA = a.host.ensureDoc("d");
+    const screen = listScreens(docA.ydoc)[0]!.id;
+    addEl(docA, screen, "ana", withLabel("Save"));
+    setLabel(docA, screen, "ana", "e1", "Send");
+    const sent = docA.rec.lastEntryNumber;
+    expect(undo(a.host, "d", ANA).ok).toBe(true);
+    setLabel(docA, screen, "bob", "e1", "Send");
+    await shut(a);
+
+    const b = fileHost(dir);
+    closers.push(() => shut(b));
+    const docB = b.host.ensureDoc("d");
+    expect(docB.rec.getEntry(sent)).toBeUndefined();
+    // the undo rows say which entry they reverted (no schema change: `doc_updates.session_id`)
+    expect(b.store.undoMarks(docB.docId!)).toEqual([expect.objectContaining({ authorId: "human:ana", target: sent })]);
+    expect(undoState(docB, "ana").canUndo).toBe(true);
+    expect(undo(b.host, "d", ANA).ok).toBe(false);
+    expect(isUndone(docB, sent)).toBe(true);
+    expect(labelOf(docB, screen)).toBe("Send");
+    // the authorship rule alone, on the rebuilt diff
+    const plan = planUndo(currentState(docB), entryDiff(docB, sent)!);
+    expect(plan.writes).toEqual([]);
+    expect(plan.skipped[0]).toMatchObject({ id: "e1", keys: ["props.label"] });
+  });
+
+  it("a redo makes the entry undoable again; the marks survive a restart in order", async () => {
+    const dir = tmp();
+    const a = fileHost(dir);
+    const docA = a.host.ensureDoc("d");
+    const screen = listScreens(docA.ydoc)[0]!.id;
+    addEl(docA, screen, "ana", el("e1"));
+    setKey(docA, screen, "ana", "e1", "x", 50);
+    const moved = docA.rec.lastEntryNumber;
+    expect(undo(a.host, "d", ANA).ok).toBe(true);
+    expect(isUndone(docA, moved)).toBe(true);
+    expect(redo(a.host, "d", { author: "human:ana" }).ok).toBe(true);
+    expect(isUndone(docA, moved)).toBe(false);
+    await shut(a);
+
+    const b = fileHost(dir);
+    closers.push(() => shut(b));
+    const docB = b.host.ensureDoc("d");
+    expect(b.store.undoMarks(docB.docId!)).toHaveLength(2);
+    expect(isUndone(docB, moved)).toBe(false);
+    expect(undo(b.host, "d", ANA)).toMatchObject({ ok: true, undone: moved });
+    expect(read(docB, screen, "e1")!.x).toBe(10);
+  });
+
+  it("an undone entry is not undone twice, even when its values come back", () => {
+    const { host, doc, screen } = memory();
+    addEl(doc, screen, "ana", el("e1"));
+    setKey(doc, screen, "ana", "e1", "x", 50);
+    expect(undo(host, "d", ANA).ok).toBe(true);
+    // Ana's own (same author) edit brings x back to the entry's value, as a new entry
+    setKey(doc, screen, "ana", "e1", "x", 50);
+    expect(undo(host, "d", ANA)).toMatchObject({ ok: true, undone: doc.rec.lastEntryNumber - 1 });
+    expect(read(doc, screen, "e1")!.x).toBe(10);
+    // the next undo takes the element's add, not the moves again
+    expect(undo(host, "d", ANA)).toMatchObject({ ok: true, undone: 1 });
+    expect(read(doc, screen, "e1")).toBeUndefined();
+    expect(undo(host, "d", ANA).ok).toBe(false);
+  });
+
+  it("canvas keys follow the same rule", () => {
+    const { host, doc, screen } = memory();
+    const set = (who: string, v: number): void => {
+      doc.ydoc.transact(() => void (getVariant(doc.ydoc, screen, "main")!.get("canvas") as Y.Map<unknown>).set("w", v), `human:${who}`);
+      doc.rec.closeEntry();
+    };
+    set("ana", 300);
+    set("bob", 500);
+    set("bob", 300);
+    const r = undo(host, "d", ANA);
+    expect(r.ok).toBe(false);
+    expect(r.skipped).toBe(1);
+    expect((getVariant(doc.ydoc, screen, "main")!.get("canvas") as Y.Map<unknown>).get("w")).toBe(300);
+  });
+
+  it("another author's edits do not split a drag: one open entry per author, ranges interleave", () => {
+    const { store, doc, screen } = memory();
+    addEl(doc, screen, "ana", el("e1"));
+    raw(doc, screen, "ana", "x", 20);
+    raw(doc, screen, "bob", "y", 5);
+    raw(doc, screen, "ana", "x", 30);
+    raw(doc, screen, "bob", "y", 6);
+    raw(doc, screen, "ana", "x", 40);
+    doc.rec.closeEntry();
+    doc.flush();
+    const rows = store.listTimeline(doc.docId!).reverse();
+    expect(rows.map((r) => r.authorId)).toEqual(["human:ana", "human:ana", "human:bob"]);
+    const [, ana, bob] = rows;
+    expect([ana!.fromSeq, ana!.toSeq]).toEqual([2, 6]);
+    expect([bob!.fromSeq, bob!.toSeq]).toEqual([3, 5]);
+    // entry numbers stay monotonic
+    expect(rows.map((r) => r.entry)).toEqual([1, 2, 3]);
+  });
+
+  it("each entry's diff holds its own author's keys only; live equals rebuilt for interleaved entries", () => {
+    const { store, doc, screen } = memory();
+    addEl(doc, screen, "ana", el("e1"));
+    raw(doc, screen, "ana", "x", 20);
+    raw(doc, screen, "bob", "y", 5);
+    raw(doc, screen, "ana", "x", 30);
+    doc.ydoc.transact(() => void (elementsOf(doc, screen).get("e1")!.get("props") as Y.Map<unknown>).set("label", "Bob"), "human:bob");
+    raw(doc, screen, "ana", "y", 77);
+    raw(doc, screen, "bob", "y", 6);
+    raw(doc, screen, "ana", "x", 40);
+    doc.rec.closeEntry();
+    doc.flush();
+    const key = `${screen}/main/e1`;
+    for (const row of store.listTimeline(doc.docId!)) {
+      const live = entryDiffLive(doc, row.entry)!;
+      const rebuilt = entryDiffRebuilt(doc, row);
+      expect(sortedJson(rebuilt), `entry ${row.entry}`).toBe(sortedJson(live));
+    }
+    const rows = store.listTimeline(doc.docId!).reverse();
+    const ana = entryDiffLive(doc, rows.find((r) => r.authorId === "human:ana" && r.fromSeq > 1)!.entry)!.elements.get(key)!;
+    // Ana moved x and y; Bob's label and his own y edits are not hers
+    expect(ana.before).toMatchObject({ x: 10, y: 5 });
+    expect(ana.after).toMatchObject({ x: 40, y: 77 });
+    expect(ana.before!.props.label).toBe(ana.after!.props.label);
+    const bob = entryDiffLive(doc, rows.find((r) => r.authorId === "human:bob")!.entry)!.elements.get(key)!;
+    expect(bob.before!.x).toBe(bob.after!.x);
+    expect(bob.before!.props.label).toBe("e1");
+    expect(bob.after!.props.label).toBe("Bob");
+  });
+
+  it("Ana's undo of an interleaved drag takes back her keys only", () => {
+    const { host, doc, screen } = memory();
+    addEl(doc, screen, "ana", el("e1"));
+    raw(doc, screen, "ana", "x", 20);
+    raw(doc, screen, "bob", "y", 5);
+    raw(doc, screen, "ana", "x", 40);
+    expect(undo(host, "d", ANA)).toMatchObject({ ok: true, skipped: 0 });
+    expect(read(doc, screen, "e1")).toMatchObject({ x: 10, y: 5 });
   });
 });
 

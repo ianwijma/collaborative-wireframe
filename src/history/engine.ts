@@ -20,11 +20,13 @@ import {
   CANVAS_ID,
   CANVAS_KEYS,
   applyWrites,
+  differingKeys,
   planUndo,
   sameValue,
   splitContainer,
   stateOfDoc,
   syncElement,
+  type ChangedKeys,
   type CurrentState,
   type Plan,
 } from "./plan.js";
@@ -70,8 +72,48 @@ const states = new WeakMap<HostedDoc, HistState>();
 
 function stateOf(doc: HostedDoc): HistState {
   let s = states.get(doc);
-  if (!s) states.set(doc, (s = { redo: new Map(), undone: new Set(), undoOf: new Map() }));
+  if (!s) {
+    states.set(doc, (s = { redo: new Map(), undone: new Set(), undoOf: new Map() }));
+    seedUndone(doc, s);
+  }
   return s;
+}
+
+/**
+ * "Already undone" after a restart. The rows of every undo / redo carry `undo-of:<entry>` in `doc_updates.session_id`
+ * (see `UNDO_OF_PREFIX`; no schema change). Walking those marks oldest first: an undo adds its target to the set, a redo
+ * (whose target is itself an undo entry) removes what that undo had added. Entries a restore or later edit changed
+ * stay "undone" too; the planner decides what is left to revert.
+ */
+function seedUndone(doc: HostedDoc, st: HistState): void {
+  const store = doc.store;
+  const docId = doc.docId;
+  if (!store || !docId || store.isClosed) return;
+  try {
+    // no flush: an undo of this process always runs after the state exists (`candidates`), so it is in the set already
+    const seen = new Set<number>();
+    for (const m of store.undoMarks(docId)) {
+      const own = store.entryAt(docId, m.seq, m.authorId);
+      if (!own || seen.has(own.entry)) continue;
+      seen.add(own.entry);
+      const reverted = st.undoOf.get(m.target);
+      if (reverted !== undefined) st.undone.delete(reverted);
+      else st.undone.add(m.target);
+      st.undoOf.set(own.entry, m.target);
+    }
+  } catch {
+    // without the marks the planner (authorship per key) still protects other people's edits
+  }
+}
+
+/** Runs `fn` (an undo / redo call) so its rows record which entry it reverts (`rec.undoOfNext`). */
+export function withUndoOf<T>(doc: HostedDoc, entry: number, fn: () => T): T {
+  doc.rec.undoOfNext = entry;
+  try {
+    return fn();
+  } finally {
+    doc.rec.undoOfNext = null;
+  }
 }
 
 /** An undo of this process reverted (or proposed to revert) the entry. */
@@ -83,9 +125,68 @@ export function markUndone(doc: HostedDoc, entry: number): void {
   stateOf(doc).undone.add(entry);
 }
 
+/** An element or canvas changed by another entry: the keys, `"all"` when it was added or deleted, undefined when nothing changed. */
+function changedKeysOf(diff: EntryDiff, container: string, id: string): ChangedKeys | undefined {
+  if (id === CANVAS_ID) {
+    const c = diff.canvas.get(container);
+    if (!c) return undefined;
+    const keys = CANVAS_KEYS.filter((k) => !sameValue(c.before[k], c.after[k]));
+    return keys.length > 0 ? new Set<string>(keys) : undefined;
+  }
+  const d = diff.elements.get(`${container}/${id}`);
+  if (!d) return undefined;
+  if (d.before === null || d.after === null) return d.before === null && d.after === null ? undefined : "all";
+  const keys = differingKeys(d.before, d.after);
+  return keys.length > 0 ? new Set<string>(keys) : undefined;
+}
+
+/** Entries to look at per element for `othersChanged` (the newest first; older ones cannot overlap an entry in undo reach). */
+const OTHERS_SCAN = 1000;
+
+/**
+ * Authorship (OQ-69): the keys of an element (or canvas) that another author changed after `ref` began, from the diffs of
+ * the entries that touch it (`timeline_elements`, plus the live entries not written yet). An entry whose diff cannot be
+ * had counts as having changed everything (`"all"`). `rebuild: false` (read-only views) uses live diffs only.
+ */
+function othersChangedOf(doc: HostedDoc, rebuild: boolean): NonNullable<CurrentState["othersChanged"]> {
+  const store = doc.store;
+  const docId = doc.docId;
+  return (container, id, ref) => {
+    const nums = new Set<number>();
+    for (const e of doc.rec.liveEntries()) {
+      if (id === CANVAS_ID ? e.canvas.has(container) || e.cpend.has(container) : e.diff.has(`${container}/${id}`) || e.pend.has(`${container}/${id}`)) nums.add(e.entry);
+    }
+    if (store && docId && !store.isClosed) {
+      const { screen, variant } = splitContainer(container);
+      for (const n of store.elementHistory(docId, screen, variant, id).slice(0, OTHERS_SCAN)) nums.add(n);
+    }
+    const out = new Set<string>();
+    for (const n of nums) {
+      if (n === ref.entry) continue;
+      const live = doc.rec.getEntry(n);
+      const row = live ?? (store && docId && !store.isClosed ? store.getEntry(docId, n) : undefined);
+      // the same author (their own later edits, undos and redos) never counts; an entry over before ours began cannot have changed it after
+      if (!row || row.authorId === ref.authorId || row.toSeq <= ref.fromSeq) continue;
+      let diff: EntryDiff | undefined = live ? entryDiffLive(doc, n) : undefined;
+      if (!diff && rebuild) {
+        try {
+          diff = entryDiff(doc, n);
+        } catch {
+          diff = undefined;
+        }
+      }
+      if (!diff) return "all";
+      const keys = changedKeysOf(diff, container, id);
+      if (keys === "all") return "all";
+      if (keys) for (const k of keys) out.add(k);
+    }
+    return out;
+  };
+}
+
 /** The doc now, with the host's human edit index for `humanAfter`. */
-export function currentState(doc: HostedDoc): CurrentState {
-  return stateOfDoc(doc.ydoc, (container, id, seq) => {
+export function currentState(doc: HostedDoc, opts: { rebuild?: boolean } = {}): CurrentState {
+  const state = stateOfDoc(doc.ydoc, (container, id, seq) => {
     const { screen, variant } = splitContainer(container);
     const seen = id === CANVAS_ID ? doc.lastHumanCanvasSeq(container) : doc.lastHumanEdit(screen, variant, id)?.seq;
     if ((seen ?? -1) > seq) return true;
@@ -99,6 +200,8 @@ export function currentState(doc: HostedDoc): CurrentState {
     }
     return false;
   });
+  state.othersChanged = othersChangedOf(doc, opts.rebuild !== false);
+  return state;
 }
 
 export interface Candidate {
@@ -115,10 +218,13 @@ export function* candidates(doc: HostedDoc, pred: (row: TimelineRow) => boolean,
   doc.rec.flush();
   const compacted = store.getDocById(docId)?.compactedThrough ?? 0;
   const cur = currentState(doc);
+  const st = stateOf(doc);
   for (const row of store.listTimeline(docId, { limit: max })) {
     // older entries are older still: the state before them is gone
     if (row.fromSeq <= compacted) break;
     if (!UNDOABLE_KINDS.has(row.originKind) || !pred(row)) continue;
+    // an undo of it exists (also one from before a restart): reverting it again would take back what others typed since
+    if (st.undone.has(row.entry)) continue;
     const diff = entryDiff(doc, row.entry);
     if (!diff) continue;
     yield { row, diff, plan: planUndo(cur, diff) };
@@ -364,9 +470,9 @@ function plainSummary(s: string): string {
   return s.replace(/^(Undo|Redo): /, "");
 }
 
-function applyPlan(doc: HostedDoc, plan: Plan, author: string, summary: string): number | undefined {
+function applyPlan(doc: HostedDoc, plan: Plan, author: string, summary: string, reverts: number): number | undefined {
   const before = doc.rec.lastEntryNumber;
-  doc.withCall(author, "undo", summary, () => applyWrites(doc.ydoc, plan.writes, author));
+  withUndoOf(doc, reverts, () => doc.withCall(author, "undo", summary, () => applyWrites(doc.ydoc, plan.writes, author)));
   const after = doc.rec.lastEntryNumber;
   return after > before ? after : undefined;
 }
@@ -399,8 +505,9 @@ function redoStack(doc: HostedDoc, author: string, flush = true): number[] {
  */
 export function undo(host: DocHost, docName: string, a: { author: string; target: "self" | "llm" }): UndoResult {
   const doc = needDoc(host, docName);
-  // the author's last burst is final now
-  doc.rec.closeEntry();
+  // the author's last burst is final now (other authors' open entries stay open)
+  if (a.target === "self") doc.rec.closeEntry(a.author);
+  else doc.rec.closeEntry();
   const pred = a.target === "self" ? (r: TimelineRow) => r.authorId === a.author : (r: TimelineRow) => r.authorId.startsWith("llm:");
   let skipped = 0;
   for (const c of candidates(doc, pred)) {
@@ -408,7 +515,7 @@ export function undo(host: DocHost, docName: string, a: { author: string; target
     if (c.plan.writes.length === 0) continue;
     const label = plainSummary(c.diff.summary ?? rowSummary(doc, c.row, c.diff.elements.size));
     const summary = `Undo: ${label}`;
-    const entry = applyPlan(doc, c.plan, a.author, summary);
+    const entry = applyPlan(doc, c.plan, a.author, summary, c.row.entry);
     const st = stateOf(doc);
     st.undone.add(c.row.entry);
     if (entry !== undefined) {
@@ -425,7 +532,7 @@ export function undo(host: DocHost, docName: string, a: { author: string; target
 /** Redo: undoes the newest undo entry on the author's redo stack with the same planner. */
 export function redo(host: DocHost, docName: string, a: { author: string }): UndoResult {
   const doc = needDoc(host, docName);
-  doc.rec.closeEntry();
+  doc.rec.closeEntry(a.author);
   const stack = redoStack(doc, a.author);
   let skipped = 0;
   while (stack.length > 0) {
@@ -438,11 +545,12 @@ export function redo(host: DocHost, docName: string, a: { author: string }): Und
       continue;
     }
     const summary = `Redo: ${plainSummary(diff.summary ?? "")}`.trimEnd();
-    const entry = applyPlan(doc, plan, a.author, summary);
+    const entry = applyPlan(doc, plan, a.author, summary, n);
     stack.pop();
     const st = stateOf(doc);
     const was = st.undoOf.get(n);
     if (was !== undefined) st.undone.delete(was);
+    if (entry !== undefined) st.undoOf.set(entry, n);
     return { ok: true, ...(entry !== undefined ? { entry } : {}), undone: n, summary, skipped: plan.skipped.length };
   }
   return { ok: false, skipped };
@@ -467,11 +575,12 @@ export function undoState(doc: HostedDoc, user?: string): UndoState {
   const rows = store.listTimeline(docId, { limit: 400 });
   const st = stateOf(doc);
   let cur: CurrentState | undefined;
-  const open = (row: TimelineRow): boolean => {
+  // note: `stateOf` seeds from storage (one flush) the first time only
+  const open =(row: TimelineRow): boolean => {
     if (row.fromSeq <= compacted || !UNDOABLE_KINDS.has(row.originKind) || st.undone.has(row.entry)) return false;
     const live = entryDiffLive(doc, row.entry);
     if (!live) return true;
-    return planUndo((cur ??= currentState(doc)), live).writes.length > 0;
+    return planUndo((cur ??= currentState(doc, { rebuild: false })), live).writes.length > 0;
   };
   let canUndo = false;
   if (author !== undefined) canUndo = rows.some((r) => r.authorId === author && open(r));
@@ -480,7 +589,7 @@ export function undoState(doc: HostedDoc, user?: string): UndoState {
     const stack = redoStack(doc, author, false);
     for (let i = stack.length - 1; i >= 0 && !canRedo; i--) {
       const diff = entryDiffLive(doc, stack[i]!);
-      if (diff && planUndo((cur ??= currentState(doc)), diff).writes.length > 0) canRedo = true;
+      if (diff && planUndo((cur ??= currentState(doc, { rebuild: false })), diff).writes.length > 0) canRedo = true;
     }
   }
   let llmCount = 0;
@@ -659,7 +768,7 @@ export function restore(
   a: { author: string; source: RestoreSource; containers?: Array<{ screen: string; variant: string }>; summary?: string },
 ): RestoreResult {
   const doc = needDoc(host, docName);
-  doc.rec.closeEntry();
+  doc.rec.closeEntry(a.author);
   const point = loadPoint(doc, a.source);
   try {
     const targets = a.containers ?? allContainers(doc.ydoc);

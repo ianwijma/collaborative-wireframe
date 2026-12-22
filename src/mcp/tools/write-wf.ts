@@ -141,7 +141,7 @@ export function writeWf(
     touchLlm(t);
     return {
       ok: false,
-      base: doc.seq,
+      base: doc.baseSeq,
       diagnostics: [],
       formatted: e.message,
       humanEdited: e.ids,
@@ -150,7 +150,7 @@ export function writeWf(
   }
   if (!r.ok) {
     touchLlm(t);
-    return { ok: false, base: doc.seq, diagnostics: r.diagnostics, formatted: r.formatted };
+    return { ok: false, base: doc.baseSeq, diagnostics: r.diagnostics, formatted: r.formatted };
   }
   touchLlm(t, [...r.applied.updated, ...r.newIds]);
   return {
@@ -158,7 +158,7 @@ export function writeWf(
     applied: { updated: r.applied.updated.map((id) => exposeId(t, id)), added: r.applied.added, deleted: r.applied.deleted },
     newIds: r.newIds.map((id) => exposeId(t, id)),
     deleted: r.deleted.map((id) => exposeId(t, id)),
-    base: doc.seq,
+    base: doc.baseSeq,
     diagnostics: [],
     ...(args.comment_id !== undefined && commentExists(doc.ydoc, args.comment_id) ? { comment_id: args.comment_id } : {}),
   };

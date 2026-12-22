@@ -9,6 +9,7 @@ import {
   markUndone,
   newestOwnUndo,
   restoreOps,
+  withUndoOf,
   type CheckpointOut,
   type ContainerOps,
   type EntryOut,
@@ -63,7 +64,7 @@ export function timeline(
     ...(screen !== undefined ? { screen } : {}),
     ...(args.author !== undefined ? { author: args.author } : {}),
   });
-  return { base: doc.seq, entries, checkpoints: listCheckpoints(doc).slice(0, MAX_CHECKPOINTS) };
+  return { base: doc.baseSeq, entries, checkpoints: listCheckpoints(doc).slice(0, MAX_CHECKPOINTS) };
 }
 
 export const checkpointDescription =
@@ -117,7 +118,7 @@ function beforeOf(c: ContainerOps): Record<string, Element> {
 function post(ctx: ToolContext, doc: HostedDoc, c: ContainerOps, summary: string): { id: string; screen: string; variant: string; ops_count: number } {
   const id = addSuggestion(
     doc.ydoc,
-    { author: LLM_AUTHOR, screen: c.screen, variant: c.variant, summary, ops: c.ops, before: beforeOf(c), base: doc.seq, commentId: null },
+    { author: LLM_AUTHOR, screen: c.screen, variant: c.variant, summary, ops: c.ops, before: beforeOf(c), base: doc.baseSeq, commentId: null },
     originOf(ctx),
   );
   return { id, screen: c.screen, variant: c.variant, ops_count: c.ops.length };
@@ -202,7 +203,7 @@ export function undoTool(ctx: ToolContext, args: { summary?: string | undefined 
       note: "a person changed these elements after your change, so the undo is a suggestion for them to apply or dismiss",
     };
   }
-  withCall(ctx, doc, "undo", summary, () => applyWrites(doc.ydoc, c.plan.writes, author));
+  withUndoOf(doc, c.row.entry, () => withCall(ctx, doc, "undo", summary, () => applyWrites(doc.ydoc, c.plan.writes, author)));
   markUndone(doc, c.row.entry);
   return { undone: { entry: c.row.entry, summary }, skipped: exposed };
 }

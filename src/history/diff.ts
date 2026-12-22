@@ -1,10 +1,10 @@
-import type * as Y from "yjs";
+import * as Y from "yjs";
 import { elementToPlain, getVariant, getVariantCanvas, getVariantElements } from "../model/doc.js";
 import type { Canvas, Element } from "../model/types.js";
 import type { HostedDoc } from "../server/host.js";
 import type { OriginKind, TimelineRow } from "../store/db.js";
 import { NotUndoable } from "../store/db.js";
-import { CANVAS_ID, sameValue, splitContainer, type CanvasChange, type ElementChange } from "./plan.js";
+import { CANVAS_ID, CanvasAcc, ElementAcc, splitContainer, type CanvasChange, type ElementChange } from "./plan.js";
 
 /** One timeline entry with what it did to the elements and canvases. */
 export interface EntryDiff {
@@ -68,22 +68,46 @@ export function entryDiffRebuilt(doc: HostedDoc, row: TimelineRow): EntryDiff {
   // containers whose canvas the entry changed carry a `@canvas` row; older rows fall back to the entry's own container
   const containers = new Set(all.filter((k) => k.elementId === CANVAS_ID).map((k) => `${k.screenId}/${k.variantId}`));
   if (row.screenId !== null && row.variantId !== null) containers.add(`${row.screenId}/${row.variantId}`);
-  const before = doc.rebuildAt(row.fromSeq - 1);
-  const after = doc.rebuildAt(row.toSeq);
+  // The entry's author's rows interleave with other authors' rows. Replay everything from the state before the entry
+  // and read the entry's elements at the edges of each of the author's segments (runs of consecutive rows), the same
+  // segments the recorder composes live (`ElementAcc`), so live and rebuilt diffs are equal.
+  const cur = doc.rebuildAt(row.fromSeq - 1);
   try {
+    const rows = store.updatesAfter(doc.docId, row.fromSeq - 1, row.toSeq);
+    const acc = new Map<string, ElementAcc>(keys.map((k) => [`${k.screenId}/${k.variantId}/${k.elementId}`, new ElementAcc()]));
+    const cacc = new Map<string, CanvasAcc>([...containers].map((c) => [c, new CanvasAcc()]));
+    let open: { el: Map<string, Element | null>; canvas: Map<string, Canvas | undefined> } | undefined;
+    const snap = (): NonNullable<typeof open> => ({
+      el: new Map(keys.map((k) => [`${k.screenId}/${k.variantId}/${k.elementId}`, elementIn(cur, `${k.screenId}/${k.variantId}`, k.elementId)])),
+      canvas: new Map([...containers].map((c) => [c, canvasIn(cur, c)])),
+    });
+    const seal = (): void => {
+      if (!open) return;
+      const now = snap();
+      for (const [key, a] of acc) a.step(open.el.get(key) ?? null, now.el.get(key) ?? null);
+      for (const [c, a] of cacc) {
+        const b = open.canvas.get(c);
+        const n = now.canvas.get(c);
+        if (b && n) a.step(b, n);
+      }
+      open = undefined;
+    };
+    for (const r of rows) {
+      const mine = r.authorId === row.authorId;
+      if (mine && !open) open = snap();
+      if (!mine) seal();
+      Y.applyUpdate(cur, r.update);
+    }
+    seal();
     const elements = new Map<string, ElementChange>();
-    for (const k of keys) {
-      const container = `${k.screenId}/${k.variantId}`;
-      elements.set(`${container}/${k.elementId}`, {
-        before: elementIn(before, container, k.elementId),
-        after: elementIn(after, container, k.elementId),
-      });
+    for (const [key, a] of acc) {
+      const r = a.result();
+      if (r) elements.set(key, r);
     }
     const canvas = new Map<string, CanvasChange>();
-    for (const c of containers) {
-      const b = canvasIn(before, c);
-      const a = canvasIn(after, c);
-      if (b && a && !sameValue(b, a)) canvas.set(c, { before: b, after: a });
+    for (const [c, a] of cacc) {
+      const r = a.result();
+      if (r) canvas.set(c, r);
     }
     return {
       entry: row.entry,
@@ -98,8 +122,7 @@ export function entryDiffRebuilt(doc: HostedDoc, row: TimelineRow): EntryDiff {
       source: "storage",
     };
   } finally {
-    before.destroy();
-    after.destroy();
+    cur.destroy();
   }
 }
 

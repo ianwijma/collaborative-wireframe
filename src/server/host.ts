@@ -17,11 +17,14 @@ import { PART_TYPE } from "../catalog/catalog.js";
 import {
   PART_VARIANT,
   addScreen,
+  allIds,
   createDoc,
   effectiveMain,
   elementToPlain,
   getVariant,
+  getVariantCanvas,
   getVariantElements,
+  listElements,
   partContainerId,
   plainToElement,
   readCanvas,
@@ -33,7 +36,13 @@ import { LLM_USER, type AwarenessState, type LlmAwareness } from "../model/prese
 import { LOCAL_OWNER, Store, type CheckpointKind, type OriginKind, type UpdateRow, type WriteOp } from "../store/db.js";
 import { Mirror, type MirrorChange } from "../store/mirror.js";
 import type { Diagnostic } from "../iw/types.js";
-import { applyWf } from "../wf/apply.js";
+import { applyWf, validateWf } from "../wf/apply.js";
+import { generateFor } from "../wf/generate.js";
+import { matchElements, matchStageOne } from "../wf/match.js";
+import type { ParsedElement } from "../wf/parse.js";
+import { parseWf } from "../wf/parse.js";
+import { newId } from "../model/ids.js";
+import { applyOps, diffToOps, type EditOp } from "../model/ops.js";
 import { startAutoCheckpoints } from "../history/engine.js";
 import { createApi } from "./api.js";
 import { startHttp, type RunningHttp } from "./http.js";
@@ -53,6 +62,11 @@ export function isValidDocName(name: string): boolean {
 
 /** R5: how many human delete records are kept for stale-base rejection */
 export const MAX_HUMAN_DELETES = 1000;
+
+/** Result of importing a changed mirror file. `merged` is set when it was a 3-way merge (what was applied, what was skipped). */
+export type MirrorImportResult =
+  | { ok: true; merged?: { applied: number; skipped: Array<{ id: string; reason: string }> } }
+  | { ok: false; error?: string; needsConfirm?: true; diagnostics?: Diagnostic[]; formatted?: string };
 
 export type EditKind ="add" | "update" | "delete";
 
@@ -1095,7 +1109,7 @@ export class HostedDoc {
     this.canvasTouched = new Set();
     if (replayRow) {
       this.suggestionApplied = false;
-      const entry = this.store && this.docId ? this.store.entryAt(this.docId, replayRow.seq)?.entry : undefined;
+      const entry = this.store && this.docId ? this.store.entryAt(this.docId, replayRow.seq, replayRow.authorId)?.entry : undefined;
       this.rec.replay(entry, { ops, touched, canvases });
       return;
     }
@@ -1136,6 +1150,15 @@ export class HostedDoc {
     return this.store.rebuildAt(this.docId, seq);
   }
 
+  /**
+   * The seq to hand out as an LLM `base` (D11): the buffered rows are persisted first, so a crash can never
+   * reuse a seq that a client already holds.
+   */
+  get baseSeq(): number {
+    this.rec.flush();
+    return this.seq;
+  }
+
   /** Writes buffered rows and mirror files now (shutdown). */
   flush(): void {
     this.rec.flush();
@@ -1148,15 +1171,121 @@ export class HostedDoc {
   }
 
   /** Import = `applyWf` with kind `file_import` by the human; the file stays as it is (diagnostics come back when the text is invalid). */
-  importMirror(path: string, userId: string): { ok: true } | { ok: false; error?: string; diagnostics?: Diagnostic[]; formatted?: string } {
+  importMirror(path: string, userId: string, force = false): MirrorImportResult {
     const change = this.mirror?.changed().find((c) => c.path === path);
     if (!this.mirror || !change) return { ok: false, error: "that file is not marked as changed" };
     const text = this.mirror.read(path);
     if (text === undefined) return { ok: false, error: "the file cannot be read" };
-    const r = this.withKind("file_import", () => applyWf(this.ydoc, change.screen, change.variant, text, `human:${userId}`));
+    const origin = `human:${userId}`;
+    if (!force) {
+      // 3-way merge: base = the file as the app wrote it (the doc at `synced_update_seq`), theirs = the file, ours = now
+      const merged = this.mergeMirror(change, text, origin);
+      if (!merged.ok) return merged;
+      this.mirror.markImported(path);
+      return merged;
+    }
+    const r = this.withKind("file_import", () => applyWf(this.ydoc, change.screen, change.variant, text, origin));
     if (!r.ok) return { ok: false, diagnostics: r.diagnostics, formatted: r.formatted };
     this.mirror.markImported(path);
     return { ok: true };
+  }
+
+  private mergeMirror(change: MirrorChange, text: string, origin: string): MirrorImportResult {
+    const store = this.store;
+    const row = store && this.docId ? store.mirrorFiles(this.docId).find((r) => r.screenId === change.screen && r.variantId === change.variant) : undefined;
+    const needsConfirm = (why: string): MirrorImportResult => ({
+      ok: false,
+      needsConfirm: true,
+      error: `${why}; importing the whole file would overwrite changes made since it was written. Replace anyway?`,
+    });
+    if (!row) return needsConfirm("the version this file was written from is unknown");
+    let base: Y.Doc;
+    try {
+      base = this.rebuildAt(row.seq);
+    } catch {
+      return needsConfirm("the version this file was written from is no longer stored (compacted)");
+    }
+    const baseVariant = getVariant(base, change.screen, change.variant);
+    const variant = getVariant(this.ydoc, change.screen, change.variant);
+    if (!baseVariant || !variant) return needsConfirm("the screen of this file changed since it was written");
+    const v = validateWf(text);
+    if (!v.ok) return { ok: false, diagnostics: v.diagnostics, formatted: v.formatted };
+    const baseGen = generateFor(base, change.screen, change.variant);
+    const baseParsed = parseWf(baseGen.text).elements;
+    const inlinedLines = new Set(baseGen.lines.filter((l) => l.instanceId !== undefined).map((l) => l.line));
+    const asElement = (p: ParsedElement, id: string, order: string): Element => ({
+      id,
+      type: p.type,
+      x: p.x,
+      y: p.y,
+      ...(p.w !== undefined ? { w: p.w } : {}),
+      ...(p.h !== undefined ? { h: p.h } : {}),
+      layer: p.layer,
+      order,
+      props: { ...p.props, flags: [...p.props.flags] },
+      createdBy: "",
+      createdAt: 0,
+    });
+    // the lines inlined from a part are read-only: the lines of the file that still equal them are not part of the merge
+    const inlined = matchStageOne(
+      baseParsed.filter((p) => inlinedLines.has(p.line)).map((p, i) => asElement(p, `inl${i}`, "")),
+      v.parsed.elements,
+    );
+    const inlinedParsed = new Set(inlined.map(([, p]) => p));
+    const theirParsed = v.parsed.elements.filter((p) => !inlinedParsed.has(p));
+    const baseEls = listElements(getVariantElements(baseVariant)).filter((e) => e.type !== PART_TYPE);
+    const match = matchElements(baseEls, theirParsed);
+    const taken = allIds(this.ydoc);
+    const idOf = new Map<ParsedElement, string>(match.matched.map(([id, p]) => [p, id]));
+    for (const p of match.added) {
+      const id = newId((c) => taken.has(c));
+      taken.add(id);
+      idOf.set(p, id);
+    }
+    const theirs = theirParsed.map((p, i) => asElement(p, idOf.get(p)!, String(i).padStart(8, "0")));
+    const ops = diffToOps(baseEls, theirs);
+    const skipped: Array<{ id: string; reason: string }> = [];
+    const apply: EditOp[] = [];
+    for (const op of ops) {
+      if (op.op === "add") {
+        apply.push(op);
+        continue;
+      }
+      const edit = this.elementEdit(change.screen, change.variant, op.id);
+      if (edit && edit.seq > row.seq) skipped.push({ id: op.id, reason: `${op.op} skipped: changed since the file was written (seq ${edit.seq})` });
+      else apply.push(op);
+    }
+    // the canvas: taken over only when nobody changed it since
+    const baseCanvas = getVariantCanvas(baseVariant);
+    const nowCanvas = getVariantCanvas(variant);
+    const fileCanvas = v.parsed.canvas;
+    const canvasKeys: Array<"preset" | "w" | "h" | "style"> = v.parsed.styleDeclared ? ["preset", "w", "h", "style"] : ["preset", "w", "h"];
+    const canvasChanged = v.parsed.canvasDeclared || v.parsed.styleDeclared ? canvasKeys.some((k) => baseCanvas[k] !== fileCanvas[k]) : false;
+    const canvasFree = JSON.stringify(baseCanvas) === JSON.stringify(nowCanvas);
+    if (canvasChanged && !canvasFree) skipped.push({ id: "canvas", reason: "canvas skipped: changed since the file was written" });
+    const result: { applied: number; skipped: typeof skipped } = { applied: 0, skipped };
+    this.withKind("file_import", () => {
+      this.ydoc.transact(() => {
+        if (canvasChanged && canvasFree) {
+          const cm = variant.get("canvas") as Y.Map<unknown>;
+          if (v.parsed.canvasDeclared) {
+            for (const k of ["preset", "w", "h"]) if (!(k in fileCanvas)) cm.delete(k);
+            for (const k of ["preset", "w", "h"] as const) {
+              const val = fileCanvas[k];
+              if (val !== undefined && cm.get(k) !== val) cm.set(k, val);
+            }
+          }
+          if (v.parsed.styleDeclared && fileCanvas.style !== undefined && cm.get("style") !== fileCanvas.style) cm.set("style", fileCanvas.style);
+          result.applied++;
+        }
+        const r = applyOps(this.ydoc, change.screen, change.variant, apply, origin);
+        for (const o of r.outcomes) {
+          if (o.error) skipped.push({ id: (apply[o.index] as { id?: string }).id ?? "", reason: `${o.op} failed: ${o.error.message}` });
+          else result.applied++;
+        }
+      }, origin);
+    });
+    return skipped.length > 0 ? { ok: true, merged: { applied: result.applied, skipped } } : { ok: true };
   }
 
   /** Ignore = the file is written again from the model. */

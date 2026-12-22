@@ -1,7 +1,7 @@
 import * as Y from "yjs";
-import { CANVAS_ID } from "../history/plan.js";
+import { CANVAS_ID, CanvasAcc, ElementAcc } from "../history/plan.js";
 import type { Canvas, Element } from "../model/types.js";
-import type { OriginKind, Store, WriteOp } from "../store/db.js";
+import { UNDO_OF_PREFIX, type OriginKind, type Store, type WriteOp } from "../store/db.js";
 
 /** One author's changes with gaps below this form one entry (D24). */
 export const ENTRY_GAP_MS = 2000;
@@ -45,6 +45,12 @@ export interface LiveEntry {
   containers: Set<string>;
   /** structure hint for entries without element rows (variant copy): the container it concerns */
   hint: { screen: string; variant: string | null } | null;
+  /** closed segments of this author (see `ElementAcc`), per element key / container; `diff` and `canvas` are their result plus `pend` */
+  acc: Map<string, ElementAcc>;
+  cacc: Map<string, CanvasAcc>;
+  /** the segment in progress: first-before / last-after since the last update of another author */
+  pend: Map<string, ElementDiff>;
+  cpend: Map<string, CanvasDiff>;
 }
 
 /** An MCP tool call in progress (one timeline entry). */
@@ -55,6 +61,8 @@ export interface CallInfo {
   kind: OriginKind | null;
   summary: string | null;
   sessionId: string | null;
+  /** an undo / redo call: the entry it reverts. Its rows carry `undo-of:<entry>` as `session_id`, which is how "already undone" survives a restart */
+  undoOf: number | null;
 }
 
 export interface RecordInput {
@@ -110,13 +118,21 @@ function splitContainer(c: string): [string, string] {
 /**
  * Entry tracking and write-behind buffer of one doc (spec 12 "Coalescing" + plan M5 Terms).
  *
- * An entry is one author's updates of one kind with gaps under 2 s; another author, an MCP call start or end,
- * a change of kind and 2 s idle close it. Updates go to one buffer per (entry, author, kind) and are written
- * as one `doc_updates` row on 500 ms idle, on a change of author/kind/entry, at the end of a call, on `flush()`.
+ * An entry is one author's updates of one kind with gaps under 2 s; that author's MCP call start or end, a change
+ * of kind and 2 s idle close it. Every author has an entry of their own, so another author's edits do not split a
+ * drag: entries of different authors can interleave in seq. An entry's diff is built from its author's own updates
+ * only (`ElementAcc`). Updates go to one buffer per (entry, author, kind) and are written as one `doc_updates` row on
+ * 500 ms idle, on a change of author/kind/entry, at the end of a call, on `flush()`.
  */
 export class Recorder {
   private readonly entries = new Map<number, LiveEntry>();
-  private open: LiveEntry | undefined;
+  /** author id -> the author's open entry */
+  private readonly opens = new Map<string, LiveEntry>();
+  private readonly closeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** author of the newest recorded update (the one whose segment is open) */
+  private lastAuthor: string | undefined;
+  /** set by the history layer right before an undo / redo call: the entry that call reverts */
+  undoOfNext: number | null = null;
   private nextEntry: number;
   private buf: Buf | undefined;
   private queue: Queue = { ops: [], elements: new Map() };
@@ -127,7 +143,6 @@ export class Recorder {
   private readonly calls: CallInfo[] = [];
   private callSeq = 0;
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
-  private closeTimer: ReturnType<typeof setTimeout> | undefined;
   private warned = false;
   private disposed = false;
 
@@ -140,8 +155,9 @@ export class Recorder {
   /** An MCP tool call starts: the open entry closes, the call's updates become one entry with `summary`. Returns the call id for `endCall`. */
   beginCall(authorId: string, kind: OriginKind | null, summary: string | null, sessionId: string | null): number {
     this.flush();
-    this.closeEntry();
-    const call: CallInfo = { id: ++this.callSeq, authorId, kind, summary, sessionId };
+    this.closeEntry(authorId);
+    const call: CallInfo = { id: ++this.callSeq, authorId, kind, summary, sessionId, undoOf: this.undoOfNext };
+    this.undoOfNext = null;
     this.calls.push(call);
     return call.id;
   }
@@ -150,10 +166,10 @@ export class Recorder {
     const i = this.calls.findIndex((c) => c.id === id);
     if (i < 0) return;
     const wasTop = i === this.calls.length - 1;
-    this.calls.splice(i, 1);
+    const [call] = this.calls.splice(i, 1);
     if (wasTop) {
       this.flush();
-      this.closeEntry();
+      this.closeEntry(call!.authorId);
     }
   }
 
@@ -164,9 +180,9 @@ export class Recorder {
 
   // ---- entries ----
 
-  /** The open entry, if any */
-  get current(): LiveEntry | undefined {
-    return this.open;
+  /** The open entry of an author, if any */
+  currentOf(authorId: string): LiveEntry | undefined {
+    return this.opens.get(authorId);
   }
 
   /** An entry of this process by number (the newest 200 are kept). */
@@ -183,27 +199,52 @@ export class Recorder {
     return this.nextEntry;
   }
 
-  closeEntry(): void {
-    clearTimeout(this.closeTimer);
-    this.closeTimer = undefined;
-    if (!this.open) return;
-    this.flush();
-    this.open.closed = true;
-    this.open = undefined;
+  /** Closes the open entry of `authorId`, or every open entry without an argument. */
+  closeEntry(authorId?: string): void {
+    const ids = authorId === undefined ? [...this.opens.keys()] : this.opens.has(authorId) ? [authorId] : [];
+    if (ids.length === 0) return;
+    // another author's buffered row keeps coalescing
+    if (this.buf && ids.includes(this.buf.authorId)) this.flush();
+    for (const id of ids) {
+      clearTimeout(this.closeTimers.get(id));
+      this.closeTimers.delete(id);
+      const e = this.opens.get(id)!;
+      this.sealSegment(e);
+      e.closed = true;
+      this.opens.delete(id);
+    }
+  }
+
+  /** The author's segment in progress is over (another author wrote, or the entry closes): it becomes part of the entry's closed steps. */
+  private sealSegment(e: LiveEntry | undefined): void {
+    if (!e) return;
+    for (const [key, d] of e.pend) {
+      let a = e.acc.get(key);
+      if (!a) e.acc.set(key, (a = new ElementAcc()));
+      a.step(d.before, d.after);
+    }
+    for (const [c, d] of e.cpend) {
+      let a = e.cacc.get(c);
+      if (!a) e.cacc.set(c, (a = new CanvasAcc()));
+      a.step(d.before, d.after);
+    }
+    e.pend.clear();
+    e.cpend.clear();
   }
 
   /** The doc update `seq` happened (not while the host replays rows on load). */
   record(u: RecordInput): void {
     if (this.disposed) return;
+    // another author's update ends the previous author's run of updates
+    if (this.lastAuthor !== undefined && this.lastAuthor !== u.authorId) this.sealSegment(this.opens.get(this.lastAuthor));
+    this.lastAuthor = u.authorId;
     const call = this.activeCall;
     const callApplies = call !== undefined && call.authorId === u.authorId;
-    let e = this.open;
+    let e = this.opens.get(u.authorId);
     const joins =
-      e !== undefined &&
-      e.authorId === u.authorId &&
-      (callApplies ? e.callId === call!.id : e.callId === null && e.kind === u.kind && u.at - e.lastAt < ENTRY_GAP_MS);
+      e !== undefined && (callApplies ? e.callId === call!.id : e.callId === null && e.kind === u.kind && u.at - e.lastAt < ENTRY_GAP_MS);
     if (!joins) {
-      this.closeEntry();
+      this.closeEntry(u.authorId);
       e = {
         entry: ++this.nextEntry,
         authorId: u.authorId,
@@ -219,32 +260,44 @@ export class Recorder {
         canvas: new Map(),
         containers: new Set(),
         hint: null,
+        acc: new Map(),
+        cacc: new Map(),
+        pend: new Map(),
+        cpend: new Map(),
       };
-      this.open = e;
+      this.opens.set(u.authorId, e);
       this.entries.set(e.entry, e);
       while (this.entries.size > MAX_LIVE_ENTRIES) this.entries.delete(this.entries.keys().next().value as number);
     }
     const entry = e!;
+    // an undo / redo call marks its rows with the entry it reverts
+    const sessionId = callApplies && call!.undoOf !== null ? `${UNDO_OF_PREFIX}${call!.undoOf}` : u.sessionId;
     // a row never spans entries, authors, kinds or sessions
     const b = this.buf;
-    if (b && (b.entry !== entry || b.authorId !== u.authorId || b.kind !== u.kind || b.sessionId !== u.sessionId)) this.flush();
+    if (b && (b.entry !== entry || b.authorId !== u.authorId || b.kind !== u.kind || b.sessionId !== sessionId)) this.flush();
 
     entry.lastAt = u.at;
     entry.toSeq = u.seq;
     if (u.hint && !entry.hint) entry.hint = u.hint;
     for (const t of u.touched) {
       const key = `${t.container}/${t.id}`;
-      const d = entry.diff.get(key);
-      if (d) d.after = t.after;
-      else entry.diff.set(key, { before: t.before, after: t.after });
+      const p = entry.pend.get(key);
+      if (p) p.after = t.after;
+      else entry.pend.set(key, { before: t.before, after: t.after });
+      const r = (entry.acc.get(key) ?? new ElementAcc()).result(entry.pend.get(key)!);
+      if (r) entry.diff.set(key, { before: r.before, after: r.after });
+      else entry.diff.delete(key);
       entry.containers.add(t.container);
       const [screen, variant] = splitContainer(t.container);
       this.queue.elements.set(`${entry.entry}|${key}`, { entry: entry.entry, screen, variant, id: t.id });
     }
     for (const c of u.canvases) {
-      const d = entry.canvas.get(c.container);
-      if (d) d.after = c.after;
-      else entry.canvas.set(c.container, { before: c.before, after: c.after });
+      const p = entry.cpend.get(c.container);
+      if (p) p.after = c.after;
+      else entry.cpend.set(c.container, { before: c.before, after: c.after });
+      const r = (entry.cacc.get(c.container) ?? new CanvasAcc()).result(entry.cpend.get(c.container)!);
+      if (r) entry.canvas.set(c.container, r);
+      else entry.canvas.delete(c.container);
       entry.containers.add(c.container);
       const [screen, variant] = splitContainer(c.container);
       this.queue.elements.set(`${entry.entry}|${c.container}/${CANVAS_ELEMENT_ID}`, { entry: entry.entry, screen, variant, id: CANVAS_ELEMENT_ID });
@@ -255,14 +308,16 @@ export class Recorder {
       this.buf.updates.push(u.update);
       this.buf.lastSeq = u.seq;
     } else {
-      this.buf = { entry, authorId: u.authorId, kind: u.kind, sessionId: u.sessionId, at: u.at, updates: [u.update], lastSeq: u.seq };
+      this.buf = { entry, authorId: u.authorId, kind: u.kind, sessionId, at: u.at, updates: [u.update], lastSeq: u.seq };
     }
     clearTimeout(this.flushTimer);
     this.flushTimer = setTimeout(() => this.flush(), FLUSH_IDLE_MS);
     this.flushTimer.unref();
-    clearTimeout(this.closeTimer);
-    this.closeTimer = setTimeout(() => this.closeEntry(), ENTRY_GAP_MS);
-    this.closeTimer.unref();
+    clearTimeout(this.closeTimers.get(u.authorId));
+    const author = u.authorId;
+    const closer = setTimeout(() => this.closeEntry(author), ENTRY_GAP_MS);
+    closer.unref();
+    this.closeTimers.set(author, closer);
   }
 
   /** Replaying a stored row on load: only the derived tables are rebuilt (`entry` = the row's timeline entry). */
@@ -387,7 +442,8 @@ export class Recorder {
   dispose(): void {
     this.flush();
     this.disposed = true;
-    clearTimeout(this.closeTimer);
+    for (const t of this.closeTimers.values()) clearTimeout(t);
+    this.closeTimers.clear();
     clearTimeout(this.flushTimer);
     clearTimeout(this.retryTimer);
   }

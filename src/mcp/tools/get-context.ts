@@ -86,7 +86,7 @@ export function getContext(ctx: ToolContext): ContextResult {
   const last = doc.lastHuman();
   return {
     doc: doc.name,
-    base: doc.seq,
+    base: doc.baseSeq,
     screens,
     parts,
     online,

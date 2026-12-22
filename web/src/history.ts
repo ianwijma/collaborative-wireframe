@@ -68,6 +68,9 @@ export interface ActionResult {
   changed?: number;
   diagnostics?: unknown;
   error?: string;
+  /** mirror import: the file cannot be merged (its base is gone); the whole file replaces the screen only with `force` */
+  needsConfirm?: boolean;
+  merged?: { applied: number; skipped: Array<{ id: string; reason: string }> };
 }
 
 export const NO_UNDO: UndoState = { canUndo: false, canRedo: false, llmCount: 0, canUndoLlm: false };
@@ -122,8 +125,8 @@ export function fetchPreview(s: Session, target: PreviewTarget, screen: string, 
 export const postRestore = (s: Session, user: string, target: PreviewTarget, screen: string, variant: string) =>
   postJson<ActionResult>(apiUrl(s, "restore"), { user, ...target, screen, variant });
 
-export const postMirror = (s: Session, user: string, path: string, action: "import" | "ignore") =>
-  postJson<ActionResult>(apiUrl(s, "mirror"), { user, path, action });
+export const postMirror = (s: Session, user: string, path: string, action: "import" | "ignore", force = false) =>
+  postJson<ActionResult>(apiUrl(s, "mirror"), { user, path, action, ...(force ? { force: true } : {}) });
 
 export const exportUrl = (s: Session, format: ExportFormat, screen: string, variant: string) =>
   apiUrl(s, "export", { format, screen, variant });

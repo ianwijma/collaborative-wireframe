@@ -145,6 +145,6 @@ function manageVariantsBody(
     ...(variant !== undefined ? { variant } : {}),
     ...(newScreen !== undefined ? { new_screen: newScreen } : {}),
     variants: (info?.variants ?? []).map((v) => ({ id: v.id, name: v.name, main: v.id === info?.main, recommended: v.recommended })),
-    base: doc.seq,
+    base: doc.baseSeq,
   };
 }

@@ -91,6 +91,8 @@ export class Mirror {
   private watcher: FSWatcher | undefined;
   private watchTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly flagged = new Map<string, MirrorChange>();
+  /** edited files whose screen was renamed or deleted: never deleted or overwritten, still listed as changed */
+  private readonly orphans = new Map<string, MirrorChange>();
   private disposed = false;
 
   constructor(o: MirrorOptions) {
@@ -171,7 +173,7 @@ export class Mirror {
     for (const p of listParts(this.o.ydoc)) {
       items.push({ screen: partContainerId(p.id), variant: PART_VARIANT, part: p.id, base: slug(p.name, "part"), id: p.id, dir: join(this.dir, "parts") });
     }
-    const used = new Set<string>();
+    const used = new Set<string>(this.orphans.keys());
     const claim = (it: Item): void => {
       let name = it.base;
       if (used.has(join(it.dir, `${name}.wf`))) name = `${it.base}-${it.id}`;
@@ -197,6 +199,7 @@ export class Mirror {
   check(): MirrorChange[] {
     const rows = new Map(this.o.store.mirrorFiles(this.o.docId).map((r) => [`${r.screenId}/${r.variantId}`, r]));
     this.flagged.clear();
+    for (const p of [...this.orphans.keys()]) if (!existsSync(p)) this.orphans.delete(p);
     for (const t of this.targets()) {
       const row = rows.get(`${t.screen}/${t.variant}`);
       if (!row || row.path !== t.path) continue;
@@ -210,7 +213,7 @@ export class Mirror {
 
   /** Files edited outside the app, waiting for Import or Ignore. */
   changed(): MirrorChange[] {
-    return [...this.flagged.values()];
+    return [...this.flagged.values(), ...this.orphans.values()];
   }
 
   /** Writes every file whose text changed, renames/removes the ones of renamed or deleted screens. A flagged file is left alone. */
@@ -229,8 +232,7 @@ export class Mirror {
     for (const [key, row] of rows) {
       const to = wantedPath.get(key);
       if (to === row.path) continue;
-      this.removeFile(row.path);
-      store.deleteMirrorFile(this.o.docId, row.screenId, row.variantId);
+      this.releaseFile(row);
       rows.delete(key);
     }
     for (const t of wanted) {
@@ -259,11 +261,21 @@ export class Mirror {
     }
     for (const [key, row] of rows) {
       if (keys.has(key)) continue;
-      this.removeFile(row.path);
-      this.flagged.delete(row.path);
-      const [screen, variant] = [row.screenId, row.variantId];
-      store.deleteMirrorFile(this.o.docId, screen, variant);
+      this.releaseFile(row);
     }
+  }
+
+  /** The container no longer owns this file: delete it, unless it was edited outside the app (then it stays, listed as changed). */
+  private releaseFile(row: { screenId: string; variantId: string; path: string; hash: string }): void {
+    const h = this.hashOf(row.path);
+    if (h !== undefined && (h !== row.hash || this.flagged.has(row.path))) {
+      const f = this.flagged.get(row.path);
+      this.orphans.set(row.path, f ?? { screen: row.screenId, variant: row.variantId, path: row.path });
+      this.flagged.delete(row.path);
+    } else {
+      this.removeFile(row.path);
+    }
+    this.o.store.deleteMirrorFile(this.o.docId, row.screenId, row.variantId);
   }
 
   private removeFile(path: string): void {
@@ -286,6 +298,11 @@ export class Mirror {
 
   /** Ignore: the file is written again from the model. */
   ignore(path: string): boolean {
+    if (this.orphans.has(path)) {
+      this.orphans.delete(path);
+      this.removeFile(path);
+      return true;
+    }
     const f = this.flagged.get(path);
     if (!f) return false;
     this.flagged.delete(path);
@@ -297,6 +314,7 @@ export class Mirror {
 
   /** After an import: the file as it is now counts as synced (the next model write replaces it with the generated text). */
   markImported(path: string): boolean {
+    if (this.orphans.delete(path)) return true;
     const f = this.flagged.get(path);
     const h = this.hashOf(path);
     if (!f || h === undefined) return false;

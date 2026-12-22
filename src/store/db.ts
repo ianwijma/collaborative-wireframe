@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -113,6 +113,13 @@ export interface TimelineRow {
   fromSeq: number;
   toSeq: number;
 }
+
+/**
+ * The `doc_updates.session_id` of the rows of an undo / redo is `undo-of:<entry>`: the entry the undo reverted (for a
+ * redo, the undo entry it reverted). The schema has no column for that link, and this one is unused for people;
+ * `Store.undoMarks` reads it back, so "already undone" survives a restart.
+ */
+export const UNDO_OF_PREFIX = "undo-of:";
 
 /** The timeline entry a row belongs to; `appendUpdate` inserts it on the first row and extends `to_seq` after that. */
 export interface EntryRef {
@@ -373,8 +380,8 @@ function pidAlive(pid: number): boolean {
 }
 
 /** Takes `<home>/host.lock`; false when a live process holds it (a stale lock of a dead pid is taken over). */
-function takeLock(path: string): boolean {
-  // `wx` creates the file atomically; a dead owner's lock is removed once and `wx` tried again
+export function takeLock(path: string, hooks: { afterRead?: () => void } = {}): boolean {
+  // `wx` creates the file atomically; a dead owner's lock is moved away once and `wx` tried again
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = openSync(path, "wx");
@@ -385,11 +392,14 @@ function takeLock(path: string): boolean {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       if (attempt > 0) return false;
       let pid = NaN;
+      let raw: string | undefined;
       try {
-        pid = Number.parseInt(readFileSync(path, "utf8").trim(), 10);
+        raw = readFileSync(path, "utf8");
+        pid = Number.parseInt(raw.trim(), 10);
       } catch {
         // gone in between: try again
       }
+      hooks.afterRead?.();
       if (Number.isFinite(pid) && pidAlive(pid)) return false;
       // a lock whose pid is not written yet (the owner is between create and write) is not stale
       if (!Number.isFinite(pid)) {
@@ -399,10 +409,37 @@ function takeLock(path: string): boolean {
           // gone in between
         }
       }
+      // Takeover: rename is atomic, so only one process moves the stale file away. If what was moved is not
+      // the stale lock we read (another process already took over), put it back and give up.
+      const tmp = `${path}.stale-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       try {
-        unlinkSync(path);
+        renameSync(path, tmp);
       } catch {
-        // someone else removed it
+        continue; // someone else moved it first: `wx` below decides (only one process can create it)
+      }
+      let moved: string | undefined;
+      try {
+        moved = readFileSync(tmp, "utf8");
+      } catch {
+        // unreadable
+      }
+      if (raw !== undefined && moved !== raw) {
+        try {
+          linkSync(tmp, path); // fails when yet another lock exists: then that one stays
+        } catch {
+          // keep the newer lock
+        }
+        try {
+          unlinkSync(tmp);
+        } catch {
+          // gone
+        }
+        return false;
+      }
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // gone
       }
     }
   }
@@ -499,6 +536,10 @@ export class Store {
 
   private migrate(): void {
     const v = num((this.db.prepare("PRAGMA user_version").get() as Row).user_version);
+    if (v > MIGRATIONS.length) {
+      this.db.close();
+      throw new Error(`cw.db was written by a newer cw (schema v${v}); update cw`);
+    }
     for (let i = v; i < MIGRATIONS.length; i++) {
       this.tx(() => {
         MIGRATIONS[i]!(this.db);
@@ -766,10 +807,36 @@ export class Store {
     return r ? timelineOf(r) : undefined;
   }
 
-  /** The entry that holds `seq` (`from_seq <= seq <= to_seq`). */
-  entryAt(docId: string, seq: number): TimelineRow | undefined {
-    const r = this.one("SELECT * FROM timeline WHERE doc_id = ? AND from_seq <= ? AND to_seq >= ? ORDER BY entry DESC LIMIT 1", docId, seq, seq);
+  /**
+   * The entry that holds `seq` (`from_seq <= seq <= to_seq`). Entries of different authors interleave, so pass the
+   * author of the row to get the right one (one author's entries never overlap).
+   */
+  entryAt(docId: string, seq: number, authorId?: string): TimelineRow | undefined {
+    const r =
+      authorId === undefined
+        ? this.one("SELECT * FROM timeline WHERE doc_id = ? AND from_seq <= ? AND to_seq >= ? ORDER BY entry DESC LIMIT 1", docId, seq, seq)
+        : this.one(
+            "SELECT * FROM timeline WHERE doc_id = ? AND author_id = ? AND from_seq <= ? AND to_seq >= ? ORDER BY entry DESC LIMIT 1",
+            docId,
+            authorId,
+            seq,
+            seq,
+          );
     return r ? timelineOf(r) : undefined;
+  }
+
+  /** The undo / redo rows (`UNDO_OF_PREFIX` in `session_id`), oldest first: which entry each reverted. */
+  undoMarks(docId: string): Array<{ seq: number; authorId: string; target: number }> {
+    const out: Array<{ seq: number; authorId: string; target: number }> = [];
+    for (const r of this.all(
+      "SELECT seq, author_id, session_id FROM doc_updates WHERE doc_id = ? AND origin_kind = 'undo' AND session_id LIKE ? ORDER BY seq",
+      docId,
+      `${UNDO_OF_PREFIX}%`,
+    )) {
+      const target = Number((r.session_id as string).slice(UNDO_OF_PREFIX.length));
+      if (Number.isInteger(target)) out.push({ seq: num(r.seq), authorId: r.author_id as string, target });
+    }
+    return out;
   }
 
   /** Highest entry number, 0 when there is none. */
@@ -898,8 +965,17 @@ export class Store {
     // rows are ordered by seq and age grows with the seq, so the old ones are a prefix
     cutoff = Math.min(cutoff, byAge);
     if (cutoff <= doc.compactedThrough) return null;
-    const whole = this.one("SELECT MAX(to_seq) AS s FROM timeline WHERE doc_id = ? AND to_seq <= ?", docId, cutoff);
-    cutoff = whole?.s === null || whole?.s === undefined ? 0 : num(whole.s);
+    // Entries of different authors interleave in seq: never cut inside any entry. While an entry spans the cutoff
+    // (`from_seq <= cutoff < to_seq`) the cutoff moves below the earliest such entry; that can expose another one.
+    for (let guard = 0; guard < 10_000; guard++) {
+      const span = this.one("SELECT MIN(from_seq) AS f FROM timeline WHERE doc_id = ? AND from_seq <= ? AND to_seq > ?", docId, cutoff, cutoff);
+      if (span?.f === null || span?.f === undefined) break;
+      cutoff = num(span.f) - 1;
+      if (cutoff <= doc.compactedThrough) return null;
+    }
+    // a row is whole: it lies in one entry, so the newest row at or below the cutoff ends at a boundary
+    const rowEnd = this.one("SELECT MAX(seq) AS s FROM doc_updates WHERE doc_id = ? AND seq <= ?", docId, cutoff);
+    cutoff = rowEnd?.s === null || rowEnd?.s === undefined ? 0 : num(rowEnd.s);
     if (cutoff <= doc.compactedThrough) return null;
     this.tx(() => {
       const ydoc = this.build(docId, cutoff);

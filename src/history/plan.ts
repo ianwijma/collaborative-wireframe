@@ -35,9 +35,23 @@ export interface CanvasChange {
 /** The part of an entry diff the planner reads. Element keys are `<screen>/<variant>/<id>`, canvas keys `<screen>/<variant>`. */
 export interface PlanDiff {
   toSeq: number;
+  /** who made the entry and where it starts: lets the planner ask `othersChanged` (absent in hand-made diffs) */
+  entry?: number;
+  authorId?: string;
+  fromSeq?: number;
   elements: ReadonlyMap<string, ElementChange>;
   canvas: ReadonlyMap<string, CanvasChange>;
 }
+
+/** The entry an `othersChanged` question is about. */
+export interface EntryRef {
+  entry: number;
+  authorId: string;
+  fromSeq: number;
+}
+
+/** Keys (undo keys, or canvas keys) another author changed; `"all"`: the element came or went, or that is not known. */
+export type ChangedKeys = ReadonlySet<string> | "all";
 
 /** The doc as it is now, as far as the planner needs it. */
 export interface CurrentState {
@@ -49,6 +63,11 @@ export interface CurrentState {
   idTaken(container: string, id: string): boolean;
   /** a human changed (or deleted) the element after `seq`; `id` = `CANVAS_ID` asks about the container canvas */
   humanAfter(container: string, id: string, seq: number): boolean;
+  /**
+   * Authorship (OQ-69): the keys another author (not the entry's own) changed on the element (`CANVAS_ID`: the canvas)
+   * after the entry began. Those keys are never reverted by the entry's undo. Absent: nobody else counts.
+   */
+  othersChanged?(container: string, id: string, entry: EntryRef): ChangedKeys | undefined;
 }
 
 /** `timeline_elements.element_id` of the row that marks an entry changing the canvas of a container. */
@@ -112,6 +131,12 @@ export function planUndo(current: CurrentState, diff: PlanDiff): Plan {
   const writes: Write[] = [];
   const skipped: Skipped[] = [];
   let human = false;
+  const ref: EntryRef | undefined =
+    diff.authorId !== undefined && diff.fromSeq !== undefined && current.othersChanged
+      ? { entry: diff.entry ?? 0, authorId: diff.authorId, fromSeq: diff.fromSeq }
+      : undefined;
+  const others = (container: string, id: string): ChangedKeys | undefined => (ref ? current.othersChanged!(container, id, ref) : undefined);
+  const blockedKey = (set: ChangedKeys | undefined, k: string): boolean => set === "all" || (set !== undefined && set.has(k));
 
   for (const key of [...diff.elements.keys()].sort()) {
     const d = diff.elements.get(key)!;
@@ -127,6 +152,12 @@ export function planUndo(current: CurrentState, diff: PlanDiff): Plan {
     if (d.before === null) {
       // added by the entry
       if (cur === null) continue;
+      // somebody else changed the element since: it is theirs now, whatever its values say
+      const theirs = others(container, id);
+      if (theirs === "all" || (theirs !== undefined && theirs.size > 0)) {
+        skipped.push({ container, id, keys: theirs === "all" ? ["all"] : [...theirs].sort() });
+        continue;
+      }
       const diffs = differingKeys(cur, d.after!);
       if (diffs.length === 0) writes.push({ op: "delete", container, id });
       else skipped.push({ container, id, keys: diffs });
@@ -148,9 +179,13 @@ export function planUndo(current: CurrentState, diff: PlanDiff): Plan {
       }
       const keys: Array<{ key: UndoKey; value: unknown }> = [];
       const kept: string[] = [];
+      const theirs = others(container, id);
       for (const k of changed) {
         const now = keyValue(cur, k);
-        if (sameValue(now, keyValue(d.after, k))) keys.push({ key: k, value: keyValue(d.before, k) });
+        if (blockedKey(theirs, k)) {
+          // another author changed this key after the entry: it may hold the entry's value again, but it is not ours to revert
+          if (!sameValue(now, keyValue(d.before, k))) kept.push(k);
+        } else if (sameValue(now, keyValue(d.after, k))) keys.push({ key: k, value: keyValue(d.before, k) });
         // already back at the old value (undone before): nothing to do, nothing to report
         else if (!sameValue(now, keyValue(d.before, k))) kept.push(k);
       }
@@ -166,9 +201,12 @@ export function planUndo(current: CurrentState, diff: PlanDiff): Plan {
     if (cur === undefined) continue;
     const keys: Array<{ key: CanvasKey; value: unknown }> = [];
     const kept: string[] = [];
+    const theirs = others(container, CANVAS_ID);
     for (const k of CANVAS_KEYS) {
       if (sameValue(d.before[k], d.after[k])) continue;
-      if (sameValue(cur[k], d.after[k])) keys.push({ key: k, value: d.before[k] });
+      if (blockedKey(theirs, k)) {
+        if (!sameValue(cur[k], d.before[k])) kept.push(k);
+      } else if (sameValue(cur[k], d.after[k])) keys.push({ key: k, value: d.before[k] });
       else if (!sameValue(cur[k], d.before[k])) kept.push(k);
     }
     if (keys.length > 0) writes.push({ op: "canvas", container, keys });
@@ -257,6 +295,143 @@ export function syncElement(m: YElement, el: Element): void {
     } else if (v !== undefined && !sameValue(pm.get(k), v)) pm.set(k, v);
   }
   if (!pm.has("flags")) pm.set("flags", []);
+}
+
+// ---- composing one author's changes (entries may interleave with other authors' rows) ----
+
+function cloneElement(el: Element): Element {
+  return JSON.parse(JSON.stringify(el)) as Element;
+}
+
+function putKey(el: Element, key: UndoKey, value: unknown): void {
+  if (key.startsWith("props.")) {
+    const props = el.props as unknown as Record<string, unknown>;
+    const pk = key.slice("props.".length);
+    if (value === undefined) delete props[pk];
+    else props[pk] = value;
+    return;
+  }
+  const rec = el as unknown as Record<string, unknown>;
+  if (value === undefined) delete rec[key];
+  else rec[key] = value;
+}
+
+interface KeyRange {
+  before: unknown;
+  after: unknown;
+}
+
+/**
+ * What one author did to one element over an entry, from that author's own steps only. A step is one *segment*: a run of
+ * the author's consecutive updates with no other author's update in between (`before` = the element before the first,
+ * `after` = after the last). Per key, `before` is the value before the first step that changed the key and `after` the
+ * value after the last one; keys the author never changed hold the same (newest) value on both sides, so another
+ * author's change in between never shows up as the author's. Live and rebuilt diffs both go through this class.
+ */
+export class ElementAcc {
+  private first: Element | null | undefined;
+  private last: Element | null = null;
+  private lastBefore: Element | null = null;
+  private steps = 0;
+  private keys = new Map<UndoKey, KeyRange>();
+
+  /** One segment. A segment that changed nothing is ignored. */
+  step(before: Element | null, after: Element | null): void {
+    if (sameValue(before, after)) return;
+    this.steps++;
+    if (this.first === undefined) this.first = before;
+    this.last = after;
+    this.lastBefore = before;
+    if (before === null || after === null) return;
+    for (const k of differingKeys(before, after)) {
+      const r = this.keys.get(k);
+      if (r) r.after = keyValue(after, k);
+      else this.keys.set(k, { before: keyValue(before, k), after: keyValue(after, k) });
+    }
+  }
+
+  private copy(): ElementAcc {
+    const c = new ElementAcc();
+    c.first = this.first;
+    c.last = this.last;
+    c.lastBefore = this.lastBefore;
+    c.steps = this.steps;
+    for (const [k, r] of this.keys) c.keys.set(k, { ...r });
+    return c;
+  }
+
+  /** The diff so far; `pending` is a segment still open (not added). Undefined: no net change. */
+  result(pending?: { before: Element | null; after: Element | null }): ElementChange | undefined {
+    let a: ElementAcc = this;
+    if (pending && !sameValue(pending.before, pending.after)) {
+      a = this.copy();
+      a.step(pending.before, pending.after);
+    }
+    if (a.steps === 0) return undefined;
+    const first = a.first ?? null;
+    const last = a.last;
+    if (first === null && last === null) return undefined;
+    if (first === null) return { before: null, after: last };
+    if (last === null) return { before: a.lastBefore, after: null };
+    const before = cloneElement(last);
+    const after = cloneElement(last);
+    let any = false;
+    for (const [k, r] of a.keys) {
+      if (sameValue(r.before, r.after)) continue;
+      putKey(before, k, r.before);
+      putKey(after, k, r.after);
+      any = true;
+    }
+    return any ? { before, after } : undefined;
+  }
+}
+
+/** `ElementAcc` for the canvas of one container. */
+export class CanvasAcc {
+  private last: Canvas | undefined;
+  private steps = 0;
+  private keys = new Map<CanvasKey, KeyRange>();
+
+  step(before: Canvas, after: Canvas): void {
+    if (sameValue(before, after)) return;
+    this.steps++;
+    this.last = after;
+    for (const k of CANVAS_KEYS) {
+      if (sameValue(before[k], after[k])) continue;
+      const r = this.keys.get(k);
+      if (r) r.after = after[k];
+      else this.keys.set(k, { before: before[k], after: after[k] });
+    }
+  }
+
+  private copy(): CanvasAcc {
+    const c = new CanvasAcc();
+    c.last = this.last;
+    c.steps = this.steps;
+    for (const [k, r] of this.keys) c.keys.set(k, { ...r });
+    return c;
+  }
+
+  result(pending?: { before: Canvas; after: Canvas }): CanvasChange | undefined {
+    let a: CanvasAcc = this;
+    if (pending && !sameValue(pending.before, pending.after)) {
+      a = this.copy();
+      a.step(pending.before, pending.after);
+    }
+    if (a.steps === 0 || !a.last) return undefined;
+    const before: Record<string, unknown> = JSON.parse(JSON.stringify(a.last));
+    const after: Record<string, unknown> = JSON.parse(JSON.stringify(a.last));
+    let any = false;
+    for (const [k, r] of a.keys) {
+      if (sameValue(r.before, r.after)) continue;
+      if (r.before === undefined) delete before[k];
+      else before[k] = r.before;
+      if (r.after === undefined) delete after[k];
+      else after[k] = r.after;
+      any = true;
+    }
+    return any ? { before: before as Canvas, after: after as Canvas } : undefined;
+  }
 }
 
 /** A `CurrentState` over a live Y.Doc. `humanAfter` is given by the host index. */

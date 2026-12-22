@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { mkdtempSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -36,10 +36,18 @@ async function open(): Promise<{ ctx: ToolContext; screen: string; ydoc: Y.Doc }
   return { ctx, screen: readCanvas(ctx, {}).screen, ydoc: ctx.host.get("default")!.ydoc };
 }
 
+/** A temp dir inside `<CW_HOME>/exports` (the only place besides the cwd that the export tool writes to). */
 function tmp(): string {
-  const dir = mkdtempSync(join(tmpdir(), "cw-vision-"));
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
+  const home = mkdtempSync(join(tmpdir(), "cw-vision-"));
+  const before = process.env.CW_HOME;
+  process.env.CW_HOME = home;
+  mkdirSync(join(home, "exports"), { recursive: true });
+  cleanup.push(() => {
+    if (before === undefined) delete process.env.CW_HOME;
+    else process.env.CW_HOME = before;
+    rmSync(home, { recursive: true, force: true });
+  });
+  return join(home, "exports");
 }
 
 function addButton(ctx: ToolContext, screen: string, x = 100, y = 100, w = 120, h = 44): string {
@@ -233,10 +241,32 @@ describe("export tool", () => {
     expect(b.paths).toEqual([file]);
     expect([...readFileSync(file).subarray(0, 8)]).toEqual(PNG_SIG);
 
-    // overwrites
+    // an existing file is replaced only with overwrite: true
     exportTool(ctx, { format: "wf", screen, path: join(dir, "t.wf") });
-    exportTool(ctx, { format: "wf", screen, path: join(dir, "t.wf") });
+    expect(() => exportTool(ctx, { format: "wf", screen, path: join(dir, "t.wf") })).toThrow(/already exists/);
+    exportTool(ctx, { format: "wf", screen, path: join(dir, "t.wf"), overwrite: true });
     expect(readFileSync(join(dir, "t.wf"), "utf8")).toContain("btn 100 100 220 144 Go");
+  });
+
+  it("refuses a path outside the cwd and <CW_HOME>/exports, a `..` escape, and symlinks", async () => {
+    const { ctx, screen } = await open();
+    const dir = tmp();
+    const outside = mkdtempSync(join(tmpdir(), "cw-outside-"));
+    cleanup.push(() => rmSync(outside, { recursive: true, force: true }));
+    // outside both roots
+    expect(() => exportTool(ctx, { format: "wf", screen, path: join(outside, "a.wf") })).toThrow(/outside/);
+    // a `..` escape out of the allowed dir
+    expect(() => exportTool(ctx, { format: "wf", screen, path: join(dir, "..", "..", "esc.wf") })).toThrow(/outside/);
+    expect(existsSync(join(dir, "..", "..", "esc.wf"))).toBe(false);
+    // a symlinked directory that leads out
+    symlinkSync(outside, join(dir, "link"));
+    expect(() => exportTool(ctx, { format: "wf", screen, path: join(dir, "link", "a.wf") })).toThrow(/symlink/);
+    expect(existsSync(join(outside, "a.wf"))).toBe(false);
+    // a symlinked target file, also with overwrite
+    writeFileSync(join(outside, "victim.wf"), "keep");
+    symlinkSync(join(outside, "victim.wf"), join(dir, "t.wf"));
+    expect(() => exportTool(ctx, { format: "wf", screen, path: join(dir, "t.wf"), overwrite: true })).toThrow(/symlink/);
+    expect(readFileSync(join(outside, "victim.wf"), "utf8")).toBe("keep");
   });
 
   it("without screen: every screen's main variant as <screen-slug>.<ext>", async () => {

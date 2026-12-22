@@ -240,12 +240,32 @@ export function ExportSheet({
 export function MirrorBanner({
   changes,
   onChoose,
+  confirm,
+  onForce,
+  onCancel,
 }: {
   changes: readonly MirrorChange[];
   onChoose: (path: string, action: "import" | "ignore") => void;
+  /** set when the import cannot be merged: the whole file would replace the screen */
+  confirm?: { path: string; message: string } | null;
+  onForce?: (path: string) => void;
+  onCancel?: () => void;
 }) {
   const first = changes[0];
   if (!first) return null;
+  if (confirm && confirm.path === first.path) {
+    return (
+      <div className="banner mirror" role="alert">
+        <span className="mirror-text">{confirm.message}</span>
+        <button type="button" className="btn small" onClick={() => onForce?.(first.path)}>
+          Replace anyway
+        </button>
+        <button type="button" className="btn small" onClick={() => onCancel?.()}>
+          Cancel
+        </button>
+      </div>
+    );
+  }
   return (
     <div className="banner mirror" role="status">
       <span className="mirror-text">{`${baseName(first.path)} was changed outside the app`}</span>
