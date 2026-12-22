@@ -26,6 +26,28 @@ export interface HttpOptions {
   /** preferred port; the next free one is used when taken (D60) */
   port: number;
   token?: string;
+  /** process-to-process channel (D19): `/rpc` and `/ctl`, loopback + `x-cw-secret` only */
+  rpc?: RpcRoutes;
+  /** keep trying the preferred port this long on EADDRINUSE before taking the next free one (handover successor) */
+  retryPortMs?: number;
+}
+
+export interface RpcRoutes {
+  /** the separate secret of the process-to-process channel; never accepted on browser routes */
+  secret: string;
+  /** `POST /rpc` (already authenticated) */
+  handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
+  /** `WS /ctl` (already authenticated) */
+  ctl(ws: WebSocket, req: IncomingMessage): void;
+}
+
+const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+/** The caller of `/rpc` and `/ctl`: a loopback socket that sends `x-cw-secret` = `secret` (constant-time compare). */
+export function rpcAuthOk(req: IncomingMessage, secret: string): boolean {
+  if (!LOOPBACK.has(req.socket.remoteAddress ?? "")) return false;
+  const given = req.headers["x-cw-secret"];
+  return typeof given === "string" && tokenOk(given, secret);
 }
 
 export interface RunningHttp {
@@ -45,7 +67,13 @@ export function newToken(): string {
   return randomBytes(24).toString("base64url");
 }
 
-function tokenOk(given: string | null, expected: string): boolean {
+/** Headers on every response of both listeners: the token in the URL must not leak through Referer or be sniffed. */
+export function securityHeaders(res: ServerResponse): void {
+  res.setHeader("referrer-policy", "no-referrer");
+  res.setHeader("x-content-type-options", "nosniff");
+}
+
+export function tokenOk(given: string | null, expected: string): boolean {
   if (given === null) return false;
   const a = Buffer.from(given);
   const b = Buffer.from(expected);
@@ -70,11 +98,11 @@ const MIME: Record<string, string> = {
 };
 
 /** Paths loaded by index.html without the query string. */
-function isPublicAsset(pathname: string): boolean {
+export function isPublicAsset(pathname: string): boolean {
   return pathname.startsWith("/assets/") || pathname.startsWith("/iw/");
 }
 
-function plain(res: ServerResponse, status: number, body: string): void {
+export function plain(res: ServerResponse, status: number, body: string): void {
   res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
   res.end(body);
 }
@@ -84,7 +112,7 @@ function plain(res: ServerResponse, status: number, body: string): void {
  * after this (the token check, the file lookup) uses this one path. undefined: malformed, a NUL
  * byte, or it climbs out of the web root.
  */
-function cleanPath(pathname: string): string | undefined {
+export function cleanPath(pathname: string): string | undefined {
   let decoded: string;
   try {
     decoded = decodeURIComponent(pathname);
@@ -108,7 +136,7 @@ async function fileIn(root: string, pathname: string): Promise<string | undefine
   }
 }
 
-async function serveStatic(root: string, pathname: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+export async function serveStatic(root: string, pathname: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
   let file = await fileIn(root, pathname === "/" ? "/index.html" : pathname);
   if (!file) {
     // assets that do not exist are a 404; any other unknown path is the app
@@ -125,7 +153,7 @@ async function serveStatic(root: string, pathname: string, req: IncomingMessage,
   res.end(req.method === "HEAD" ? undefined : body);
 }
 
-function refuseUpgrade(socket: import("node:stream").Duplex, status: number, text: string): void {
+export function refuseUpgrade(socket: import("node:stream").Duplex, status: number, text: string): void {
   socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   socket.destroy();
 }
@@ -139,9 +167,16 @@ export async function startHttp(opts: HttpOptions): Promise<RunningHttp> {
   const server = createServer((req, res) => {
     void (async () => {
       try {
+        securityHeaders(res);
         const url = new URL(req.url ?? "/", "http://localhost");
         const path = cleanPath(url.pathname);
         if (path === undefined) return plain(res, 403, "forbidden");
+        if (path === "/rpc" || path === "/ctl") {
+          // not a browser route: the browser token is ignored here, only loopback + the rpc secret count
+          if (!opts.rpc || !rpcAuthOk(req, opts.rpc.secret)) return plain(res, 403, "forbidden");
+          if (path === "/rpc" && req.method === "POST") return await opts.rpc.handle(req, res);
+          return plain(res, 405, "method not allowed");
+        }
         if (opts.api && path.startsWith("/api/")) {
           // same token rule as the static files; the API decides which methods it takes
           if (!tokenOk(url.searchParams.get("token"), token)) return plain(res, 403, "forbidden");
@@ -168,8 +203,13 @@ export async function startHttp(opts: HttpOptions): Promise<RunningHttp> {
     } catch {
       return refuseUpgrade(socket, 400, "Bad Request");
     }
+    if (url.pathname === "/ctl") {
+      if (!opts.rpc || !rpcAuthOk(req, opts.rpc.secret)) return refuseUpgrade(socket, 403, "Forbidden");
+      const rpc = opts.rpc;
+      return wss.handleUpgrade(req, socket, head, (ws) => rpc.ctl(ws, req));
+    }
     if (!tokenOk(url.searchParams.get("token"), token)) return refuseUpgrade(socket, 403, "Forbidden");
-    const m = /^\/sync\/([^/]+)$/.exec(url.pathname);
+    const m =/^\/sync\/([^/]+)$/.exec(url.pathname);
     if (!m) return refuseUpgrade(socket, 404, "Not Found");
     let docId: string;
     try {
@@ -181,7 +221,7 @@ export async function startHttp(opts: HttpOptions): Promise<RunningHttp> {
     wss.handleUpgrade(req, socket, head, (ws) => opts.target.connect(ws, req, docId));
   });
 
-  const port = await listenOnFreePort(server, host, opts.port);
+  const port = await listenOnFreePort(server, host, opts.port, 100, opts.retryPortMs);
 
   return {
     server,

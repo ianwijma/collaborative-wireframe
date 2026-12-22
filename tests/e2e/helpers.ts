@@ -15,12 +15,12 @@ export type Call = (name: string, args?: Json) => Promise<Json>;
  * Spawn `cw mcp` (no browser opened) and connect a real MCP client over stdio.
  * The process gets its own temp `CW_HOME` (never `~/.cw`); pass `home` to start a second process on the same data.
  */
-export async function connect(opts: { home?: string } = {}): Promise<{ client: Client; call: Call; home: string }> {
+export async function connect(opts: { home?: string; env?: Record<string, string> } = {}): Promise<{ client: Client; call: Call; home: string }> {
   const home = opts.home ?? mkdtempSync(join(tmpdir(), "cw-e2e-"));
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [CLI, "mcp"],
-    env: { ...getDefaultEnvironment(), CW_NO_OPEN: "1", CW_HOME: home },
+    env: { ...getDefaultEnvironment(), CW_NO_OPEN: "1", CW_HOME: home, ...opts.env },
     stderr: "inherit",
   });
   const client = new Client({ name: "cw-e2e", version: "0.0.0" });

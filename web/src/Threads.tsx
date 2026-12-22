@@ -107,6 +107,8 @@ export interface ThreadsProps {
   onStatus: (id: string, status: CommentStatus) => void;
   act: SuggestionActions;
   onClose: () => void;
+  /** the public viewer: threads can be read, nothing can be changed, replied to or applied */
+  readOnly?: boolean;
 }
 
 function Pin({ c, n }: { c: CommentPlain; n: number | undefined }) {
@@ -137,7 +139,7 @@ function ThreadList({ p }: { p: ThreadsProps }) {
   const done = p.threads.filter((c) => c.status === "resolved");
   return (
     <>
-      {p.threads.length === 0 && <p className="muted pad">No comments yet. Use Comment to mark an area.</p>}
+      {p.threads.length === 0 && <p className="muted pad">{p.readOnly ? "No comments yet." : "No comments yet. Use Comment to mark an area."}</p>}
       {live.length > 0 && (
         <ul className="tlist">
           {live.map((c) => (
@@ -191,6 +193,10 @@ function Thread({ c, p }: { c: CommentPlain; p: ThreadsProps }) {
         <p className="note-orphan" data-testid="gone-note">
           {goneNote}
         </p>
+      ) : p.readOnly ? (
+        <p className="muted" data-testid="thread-status">
+          Status: {STATUS_LABEL[c.status]}
+        </p>
       ) : (
         <div className="seg" role="group" aria-label="Status">
           {(["open", "working", "resolved"] as const).map((st) => (
@@ -212,10 +218,19 @@ function Thread({ c, p }: { c: CommentPlain; p: ThreadsProps }) {
           {r.author.name}: {r.body}
         </div>
       ))}
-      {linked.map((s) => (
-        <SuggestionBody key={s.id} s={s} act={p.act} />
-      ))}
-      {!goneNote && (
+      {linked.map((s) =>
+        p.readOnly ? (
+          <div key={s.id} className="sugg">
+            <div className="sugg-head">
+              <span className="badge">Suggestion</span>
+            </div>
+            <p>{s.summary}</p>
+          </div>
+        ) : (
+          <SuggestionBody key={s.id} s={s} act={p.act} />
+        ),
+      )}
+      {!goneNote && !p.readOnly && (
         <div className="reply-row">
           <input
             className="label-input"

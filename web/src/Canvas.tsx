@@ -10,6 +10,7 @@ import {
   endpoints,
   gridFor,
   hitTest,
+  midpoint,
   movedEndpoint,
   movedPosition,
   resizedSize,
@@ -18,7 +19,20 @@ import {
   type Rect,
   type RectWrite,
 } from "./geometry";
-import { beginGesture, endGesture, ownsPointer, pastThreshold, type Gesture, type GestureMode } from "./gesture";
+import {
+  NO_TOUCHES,
+  beginGesture,
+  endGesture,
+  ownsPointer,
+  pastThreshold,
+  pinchNow,
+  touchDown,
+  touchMove,
+  touchUp,
+  type Gesture,
+  type GestureMode,
+  type TouchState,
+} from "./gesture";
 import { usesLabel } from "./EditControls";
 import type { View } from "./model";
 import { CURSOR_HIDE_MS, useNow, type Peer, type Presence } from "./presence";
@@ -57,6 +71,10 @@ export interface CanvasProps {
   onRegion?: (region: RegionRect) => void;
   /** tap on empty canvas (no element): lets the app pick a comment region */
   onTapEmpty?: (p: Point) => void;
+  /** two-finger pinch/pan: new zoom, and the canvas point `anchor` that must sit under client point `at` */
+  onPinch?: (t: { zoom: number; anchor: Point; at: Point }) => void;
+  /** the public viewer: no selecting, moving, marking or label editing; pinch and scroll still work */
+  readOnly?: boolean;
   /** drawn between the art and the overlay (ghost preview) */
   under?: ReactNode;
   /** drawn inside the overlay (pins, regions, draft) */
@@ -121,8 +139,37 @@ export function Canvas(p: CanvasProps) {
     return true;
   };
 
+  // pinch (D30): touch fingers are tracked in the capture phase, so handles cannot hide a second finger
+  const touches = useRef<TouchState>(NO_TOUCHES);
+  const cancelGesture = () => {
+    const d = drag.current;
+    drag.current = null;
+    if (d?.active) p.presence.setDragging(null);
+    setPreview(null);
+    setRubber(null);
+  };
+  const downCapture = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== "touch" || !p.boardRef.current) return;
+    const board = p.boardRef.current.getBoundingClientRect();
+    const r = touchDown(touches.current, e.pointerId, clientPt(e), (a, b) => ({
+      zoom,
+      anchor: toCanvas(midpoint(a, b), board, zoom),
+    }));
+    touches.current = r.state;
+    if (r.started) {
+      // a second finger cancels the one-finger gesture without writing
+      cancelGesture();
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+  };
+  const lift = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") touches.current = touchUp(touches.current, e.pointerId);
+  };
+
   const down = (e: PointerEvent<HTMLDivElement>) => {
+    if (p.readOnly) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (touches.current.locked) return;
     if (editing) return;
     if (p.commentMode) {
       if (!p.commentLocked) start(e, "region", null, false);
@@ -135,11 +182,20 @@ export function Canvas(p: CanvasProps) {
 
   const downHandle = (mode: GestureMode) => (e: PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    if (!selected) return;
+    if (!selected || touches.current.locked) return;
     start(e, mode, selected.id, true);
   };
 
   const move = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch" && touches.current.pts.has(e.pointerId)) {
+      touches.current = touchMove(touches.current, e.pointerId, clientPt(e));
+      const now = pinchNow(touches.current);
+      if (now) {
+        p.onPinch?.(now);
+        return;
+      }
+      if (touches.current.locked) return;
+    }
     p.presence.setCursor(point(e));
     const d = drag.current;
     if (!ownsPointer(d, e.pointerId)) return;
@@ -207,6 +263,7 @@ export function Canvas(p: CanvasProps) {
   const leave = () => p.presence.setCursor(null);
 
   const dbl = (e: MouseEvent<HTMLDivElement>) => {
+    if (p.readOnly) return;
     const r = p.boardRef.current!.getBoundingClientRect();
     const hit = hitTest(view.elements, toCanvas({ x: e.clientX, y: e.clientY }, r, zoom), view.size, HIT_TOLERANCE_PX / zoom);
     const el = hit ? byId.get(hit) : undefined;
@@ -226,6 +283,8 @@ export function Canvas(p: CanvasProps) {
     <div
       className={`board${p.commentMode ? " commenting" : ""}`}
       ref={p.boardRef}
+      data-testid="canvas-board"
+      data-zoom={zoom}
       style={{ width: view.size.w * zoom, height: view.size.h * zoom }}
     >
       {/* SVG comes from IW's render_svg of our own generated .wf. */}
@@ -242,10 +301,18 @@ export function Canvas(p: CanvasProps) {
       {p.under}
       <div
         className="overlay"
+        data-testid="canvas-overlay"
+        onPointerDownCapture={downCapture}
         onPointerDown={down}
         onPointerMove={move}
-        onPointerUp={(e) => end(e, false)}
-        onPointerCancel={(e) => end(e, true)}
+        onPointerUp={(e) => {
+          lift(e);
+          end(e, false);
+        }}
+        onPointerCancel={(e) => {
+          lift(e);
+          end(e, true);
+        }}
         onLostPointerCapture={(e) => end(e, true)}
         onPointerLeave={leave}
         onDoubleClick={dbl}

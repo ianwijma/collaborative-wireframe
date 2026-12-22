@@ -19,6 +19,12 @@ const SYNC_STEP2 = 1;
 const SYNC_UPDATE = 2;
 const PING_MS = 30_000;
 const WS_OPEN = 1;
+/** a socket with more than this unsent is closed (any role) */
+export const MAX_BUFFERED = 16 * 1024 * 1024;
+/** the same cap for a read-only (public viewer) socket */
+export const MAX_BUFFERED_VIEWER = 2 * 1024 * 1024;
+/** a read-only (public viewer) socket gets the full state at most this often */
+export const VIEWER_STEP1_GAP_MS = 2000;
 
 function writeVarUint(out: number[], n: number): void {
   let v = n;
@@ -77,6 +83,10 @@ export class SyncDoc {
   readonly conns = new Map<WebSocket, Set<number>>();
   /** socket -> the user id of its sync URL (`&user=<id>`), when it had one */
   readonly users = new Map<WebSocket, string>();
+  /** sockets that may not write (public viewers) */
+  private readonly readOnly = new Set<WebSocket>();
+  /** read-only socket -> when it last got a step-1 answer */
+  private readonly lastStep1 = new WeakMap<WebSocket, number>();
 
   constructor(readonly ydoc: Y.Doc) {
     this.awareness = new Awareness(ydoc);
@@ -101,11 +111,22 @@ export class SyncDoc {
       for (const id of removed) owner.delete(id);
     }
     const msg = frame(MESSAGE_AWARENESS, undefined, encodeAwarenessUpdate(this.awareness, changed));
-    for (const ws of this.conns.keys()) this.send(ws, msg);
+    // viewers of the public link get no presence (names, cursors)
+    for (const ws of this.conns.keys()) if (!this.readOnly.has(ws)) this.send(ws, msg);
   };
 
   private send(ws: WebSocket, msg: Uint8Array): void {
     if (ws.readyState !== WS_OPEN) return void this.drop(ws);
+    // a peer that does not read: no unbounded buffering on our side
+    if (ws.bufferedAmount > (this.readOnly.has(ws) ? MAX_BUFFERED_VIEWER : MAX_BUFFERED)) {
+      this.drop(ws);
+      try {
+        ws.terminate();
+      } catch {
+        /* already closed */
+      }
+      return;
+    }
     try {
       ws.send(msg, (err) => {
         if (err) this.drop(ws);
@@ -120,6 +141,7 @@ export class SyncDoc {
     if (!ids) return;
     this.conns.delete(ws);
     this.users.delete(ws);
+    this.readOnly.delete(ws);
     removeAwarenessStates(this.awareness, [...ids], null);
     try {
       ws.close();
@@ -132,12 +154,22 @@ export class SyncDoc {
     try {
       const r = new Reader(toBytes(data));
       const type = r.varUint();
+      const readOnly = this.readOnly.has(ws);
       if (type === MESSAGE_SYNC) {
         const sub = r.varUint();
         const payload = r.varUint8Array();
-        if (sub === SYNC_STEP1) this.send(ws, frame(MESSAGE_SYNC, SYNC_STEP2, Y.encodeStateAsUpdate(this.ydoc, payload)));
-        else if (sub === SYNC_STEP2 || sub === SYNC_UPDATE) Y.applyUpdate(this.ydoc, payload, ws);
-      } else if (type === MESSAGE_AWARENESS) {
+        if (sub === SYNC_STEP1) {
+          if (readOnly) {
+            // a flood of step 1 would make the server encode and send the whole doc each time: one answer per gap
+            const now = Date.now();
+            if (now - (this.lastStep1.get(ws) ?? 0) < VIEWER_STEP1_GAP_MS) return;
+            this.lastStep1.set(ws, now);
+          }
+          this.send(ws, frame(MESSAGE_SYNC, SYNC_STEP2, Y.encodeStateAsUpdate(this.ydoc, payload)));
+        }
+        // a read-only (public viewer) socket may ask for state, never write it
+        else if ((sub === SYNC_STEP2 || sub === SYNC_UPDATE) && !readOnly) Y.applyUpdate(this.ydoc, payload, ws);
+      } else if (type === MESSAGE_AWARENESS && !readOnly) {
         applyAwarenessUpdate(this.awareness, r.varUint8Array(), ws);
       }
     } catch (e) {
@@ -145,10 +177,14 @@ export class SyncDoc {
     }
   }
 
-  /** Attach a socket: sync step 1 and the current awareness states go out first. */
-  connect(ws: WebSocket, userId?: string): void {
+  /**
+   * Attach a socket: sync step 1 and the current awareness states go out first. `readOnly` (the public
+   * share link): the socket receives every update, but its step 2 / update / awareness messages are dropped.
+   */
+  connect(ws: WebSocket, userId?: string, opts: { readOnly?: boolean } = {}): void {
     ws.binaryType = "nodebuffer";
     this.conns.set(ws, new Set());
+    if (opts.readOnly) this.readOnly.add(ws);
     if (userId) this.users.set(ws, userId);
     ws.on("message", (data) => this.onMessage(ws, data));
     let pong = true;
@@ -178,7 +214,7 @@ export class SyncDoc {
 
     this.send(ws, frame(MESSAGE_SYNC, SYNC_STEP1, Y.encodeStateVector(this.ydoc)));
     const states = [...this.awareness.getStates().keys()];
-    if (states.length > 0) this.send(ws, frame(MESSAGE_AWARENESS, undefined, encodeAwarenessUpdate(this.awareness, states)));
+    if (states.length > 0 && !opts.readOnly) this.send(ws, frame(MESSAGE_AWARENESS, undefined, encodeAwarenessUpdate(this.awareness, states)));
   }
 
   destroy(): void {

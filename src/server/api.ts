@@ -6,6 +6,7 @@ import { slugOf } from "../mcp/tools/export.js";
 import { listParts, listScreens } from "../model/structure.js";
 import type { DocHost } from "./host.js";
 import type { ApiHandler } from "./http.js";
+import { listNet, ShareError } from "./share.js";
 
 /** JSON API for the web app (plan M5 section 2). The token is checked by the HTTP layer. */
 const ROUTE = /^\/api\/docs\/([^/]+)\/(history|undo|redo|checkpoint|preview|restore|export|mirror)$/;
@@ -63,8 +64,38 @@ function sourceOf(entry: unknown, cp: unknown): RestoreSource {
   return { entry: n };
 }
 
+/** `/api/share`, `/api/share/start`, `/api/share/stop`, `/api/net` (main token only; the public listener has none of these). */
+async function shareRoute(host: DocHost, req: IncomingMessage, res: ServerResponse, url: URL, path: string): Promise<void> {
+  const method = req.method === "HEAD" ? "GET" : req.method;
+  const want = path === "/api/share" || path === "/api/net" ? "GET" : "POST";
+  if (method !== want) {
+    res.setHeader("allow", want === "GET" ? "GET, HEAD" : "POST");
+    return json(res, 405, { ok: false, error: "method not allowed" });
+  }
+  try {
+    if (path === "/api/share") return json(res, 200, host.share.status());
+    if (path === "/api/net") {
+      const http = host.running;
+      if (!http) return json(res, 503, { ok: false, error: "server not running" });
+      const doc = url.searchParams.get("doc") ?? undefined;
+      return json(res, 200, listNet(http, doc, host.share.dnsName));
+    }
+    if (path === "/api/share/stop") return json(res, 200, await host.share.stop("user"));
+    const b = await readBody(req);
+    return json(res, 200, await host.share.start(strOf(b.doc, "doc")));
+  } catch (e) {
+    if (e instanceof HistoryError) return json(res, e.status, { ok: false, error: e.message });
+    if (e instanceof ShareError) return json(res, e.status, { ok: false, error: e.message });
+    process.stderr.write(`cw: share error: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`);
+    return json(res, 500, { ok: false, error: "server error" });
+  }
+}
+
 export function createApi(host: DocHost): ApiHandler {
   return async (req, res, url, path) => {
+    if (path === "/api/share" || path === "/api/net" || path === "/api/share/start" || path === "/api/share/stop") {
+      return shareRoute(host, req, res, url, path);
+    }
     const m = ROUTE.exec(path);
     if (!m) return json(res, 404, { ok: false, error: "not found" });
     const name = m[1]!;

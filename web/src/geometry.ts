@@ -62,6 +62,38 @@ export function stepZoom(zoom: number, dir: 1 | -1): number {
   return [...ZOOM_STEPS].reverse().find((s) => s < zoom - eps) ?? ZOOM_STEPS[0]!;
 }
 
+export const MIN_ZOOM: number = ZOOM_STEPS[0]!;
+export const MAX_ZOOM: number = ZOOM_STEPS[ZOOM_STEPS.length - 1]!;
+
+/** Keep a zoom inside the limits of the zoom buttons. */
+export function clampZoom(z: number): number {
+  if (!Number.isFinite(z)) return 1;
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
+}
+
+export function distance(a: Point, b: Point): number {
+  return Math.hypot(b.x - a.x, b.y - a.y);
+}
+
+export function midpoint(a: Point, b: Point): Point {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+/** Pinch: zoom = startZoom x dist/startDist, clamped. A zero start distance keeps the zoom. */
+export function pinchZoom(startZoom: number, startDist: number, dist: number): number {
+  return clampZoom(startDist > 0 ? (startZoom * dist) / startDist : startZoom);
+}
+
+/** Where the board's top-left must be on screen so that canvas point `anchor` sits at client point `at` under `zoom`. */
+export function boardOriginFor(anchor: Point, at: Point, zoom: number): Point {
+  return { x: at.x - anchor.x * zoom, y: at.y - anchor.y * zoom };
+}
+
+/** New scroll offsets so the board moves from its current client top-left `board` to `origin` (scrolling by d moves content by -d). */
+export function scrollToOrigin(scroll: Point, board: { left: number; top: number }, origin: Point): Point {
+  return { x: scroll.x + board.left - origin.x, y: scroll.y + board.top - origin.y };
+}
+
 /** Rect of an element in canvas px: box types use x,y,w,h (lines/arrows normalised), point types the D44 estimate, full types the canvas. */
 export function elementRect(el: Element, canvas: { w: number; h: number }): Rect {
   const kind = getEntry(el.type)?.kind;

@@ -20,7 +20,10 @@ import { generateFor, type GeneratedWf } from "../wf/generate.js";
 import { diagnosticsWithElementIds, type DiagnosticWithElement } from "../wf/apply.js";
 
 export interface ToolContext {
+  /** replaced when a follower process becomes the host (D19) */
   host: DocHost;
+  /** this process took over as host from a host that handed over (also `host.cameFromHandover`) */
+  cameFromHandover?: boolean;
   /** id of this `cw mcp` process; it goes to `doc_updates.session_id` */
   session: string;
   /** `clientInfo.name` of the MCP client (known after `initialize`); the origin of its edits is `llm:<slug>` */

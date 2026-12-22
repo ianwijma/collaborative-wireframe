@@ -304,6 +304,8 @@ button:disabled {
   inset: 0;
   overflow: auto;
   background: var(--canvas-bg);
+  /* one finger scrolls; the page itself never pinch-zooms (the canvas handles the pinch, D30) */
+  touch-action: pan-x pan-y;
 }
 
 .stage {
@@ -440,6 +442,11 @@ button:disabled {
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* the viewer cannot edit: one finger pans the board natively, the pinch is still ours */
+.viewer .overlay {
+  touch-action: pan-x pan-y;
 }
 
 .sel,
@@ -2183,6 +2190,149 @@ button.wf-line {
 
   /* the part name needs the room: "Back" alone, the full text stays in the label */
   .back-to {
+    display: none;
+  }
+}
+
+/* ---- share and open on phone (M6, D56) ---- */
+
+.sheet.share-card {
+  gap: 12px;
+  max-height: 85dvh;
+}
+
+.sheet.centered.wide {
+  width: min(520px, calc(100vw - 32px));
+  top: 12%;
+}
+
+.share-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.share-head h2 {
+  flex: 1;
+  text-align: left;
+}
+
+.share-note {
+  margin: 0;
+}
+
+.share-url-row {
+  display: flex;
+  gap: 8px;
+}
+
+.share-url-row .label-input {
+  flex: 1;
+}
+
+.share-live,
+.phone-card {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.qr {
+  flex: none;
+  width: 168px;
+  height: 168px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.qr svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.share-side {
+  flex: 1;
+  min-width: 160px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.badge.live {
+  color: var(--ok);
+}
+
+.share-error {
+  margin: 0;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  border: 1px solid var(--bad);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+
+.share-error strong {
+  color: var(--bad);
+}
+
+.share-stopped,
+.share-starting {
+  margin: 0;
+  font-weight: 600;
+}
+
+.radios {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+}
+
+.radio {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.radio input {
+  width: 20px;
+  height: 20px;
+}
+
+.phone-url {
+  max-width: 100%;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+/* the public viewer */
+
+.viewer-select {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+}
+
+.badge.viewonly {
+  color: var(--muted);
+}
+
+@media (max-width: 767px) {
+  .viewer-title {
     display: none;
   }
 }

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -69,6 +69,8 @@ export interface StoreOptions {
   compaction?: Partial<CompactionOptions>;
   /** shown in every MCP result (the lock fallback sets it) */
   warning?: string;
+  /** `PRAGMA locking_mode = EXCLUSIVE`: only the lock owner (the host) may have the file open */
+  exclusive?: boolean;
 }
 
 export interface UserRow {
@@ -370,7 +372,7 @@ export function defaultHome(): string {
   return process.env.CW_HOME && process.env.CW_HOME !== "" ? process.env.CW_HOME : join(homedir(), ".cw");
 }
 
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -379,8 +381,32 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-/** Takes `<home>/host.lock`; false when a live process holds it (a stale lock of a dead pid is taken over). */
-export function takeLock(path: string, hooks: { afterRead?: () => void } = {}): boolean {
+/**
+ * POSIX: the data dir must be ours (it holds the token and the rpc secret). Another owner: refuse; group/other
+ * bits on our own dir: chmod 0700. No-op where there are no uids.
+ */
+export function secureHome(home: string): void {
+  if (process.platform === "win32" || typeof process.getuid !== "function") return;
+  const st = statSync(home);
+  if (st.uid !== process.getuid()) throw new Error(`${home} is not owned by this user; refusing to use it (set CW_HOME to a directory you own)`);
+  if ((st.mode & 0o077) !== 0) chmodSync(home, 0o700);
+}
+
+/** The pid text in a lock file, or NaN. */
+function lockPid(path: string): number {
+  try {
+    return Number.parseInt(readFileSync(path, "utf8").trim(), 10);
+  } catch {
+    return Number.NaN;
+  }
+}
+
+/**
+ * Takes `<home>/host.lock`; false when a live process holds it (a stale lock of a dead pid is taken over).
+ * `hooks.stalePid`: the caller found that this live pid is not a cw host any more (a reused pid after a crash),
+ * so a lock naming it is stale too.
+ */
+export function takeLock(path: string, hooks: { afterRead?: () => void; stalePid?: number } = {}): boolean {
   // `wx` creates the file atomically; a dead owner's lock is moved away once and `wx` tried again
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -400,7 +426,7 @@ export function takeLock(path: string, hooks: { afterRead?: () => void } = {}): 
         // gone in between: try again
       }
       hooks.afterRead?.();
-      if (Number.isFinite(pid) && pidAlive(pid)) return false;
+      if (Number.isFinite(pid) && pidAlive(pid) && pid !== hooks.stalePid) return false;
       // a lock whose pid is not written yet (the owner is between create and write) is not stale
       if (!Number.isFinite(pid)) {
         try {
@@ -462,6 +488,8 @@ export class Store {
     this.warning = opts.warning;
     this.compaction = { ...DEFAULT_COMPACTION, ...opts.compaction };
     this.db = new DatabaseSync(file);
+    // backstop for the host lock: a second process cannot open the same file while the host holds it
+    if (opts.exclusive) this.db.exec("PRAGMA locking_mode = EXCLUSIVE");
     this.db.exec("PRAGMA journal_mode = WAL");
     this.db.exec("PRAGMA synchronous = NORMAL");
     this.db.exec("PRAGMA foreign_keys = ON");
@@ -475,24 +503,62 @@ export class Store {
    */
   static open(opts: { home?: string; compaction?: Partial<CompactionOptions> } = {}): Store {
     const home = opts.home ?? defaultHome();
-    mkdirSync(home, { recursive: true });
-    const lock = join(home, "host.lock");
-    if (!takeLock(lock)) {
-      return new Store(":memory:", {
+    return (
+      Store.tryOpen(opts) ??
+      new Store(":memory:", {
         ...(opts.compaction ? { compaction: opts.compaction } : {}),
         warning: `another cw process owns ${home}; this session is not saved`,
-      });
-    }
+      })
+    );
+  }
+
+  /** Like `open`, but undefined (no store made) when a live process holds `<home>/host.lock`. The caller is then a follower (D19). */
+  static tryOpen(
+    opts: {
+      home?: string;
+      compaction?: Partial<CompactionOptions>;
+      stalePid?: number;
+      /** test seams: run right after the lock was taken / after the store was opened */
+      hooks?: { afterLock?: () => void; afterOpen?: () => void };
+    } = {},
+  ): Store | undefined {
+    const home = opts.home ?? defaultHome();
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    secureHome(home);
+    const lock = join(home, "host.lock");
+    // what the lock said before we took it: put back when the store cannot be opened (the old holder is alive)
+    let previous: string | undefined;
     try {
-      const store = new Store(join(home, "cw.db"), { home, ...(opts.compaction ? { compaction: opts.compaction } : {}) });
+      previous = readFileSync(lock, "utf8");
+    } catch {
+      // no lock yet
+    }
+    if (!takeLock(lock, opts.stalePid !== undefined ? { stalePid: opts.stalePid } : {})) return undefined;
+    // three processes taking over one stale lock: be sure the file names us before anything is opened
+    opts.hooks?.afterLock?.();
+    if (lockPid(lock) !== process.pid) return undefined;
+    try {
+      const store = new Store(join(home, "cw.db"), { home, exclusive: true, ...(opts.compaction ? { compaction: opts.compaction } : {}) });
       store.lockPath = lock;
+      opts.hooks?.afterOpen?.();
+      if (lockPid(lock) !== process.pid) {
+        // lost the lock while opening: we are not the host (close() leaves a lock that is not ours alone)
+        store.close();
+        return undefined;
+      }
       return store;
     } catch (e) {
-      try {
-        unlinkSync(lock);
-      } catch {
-        // already gone
+      // Give the previous holder's pid back (only when the lock is still ours); a locked db means a live holder still
+      // has it: be no host (the caller follows or runs in memory). Any other error (a newer schema) is thrown.
+      if (lockPid(lock) === process.pid) {
+        try {
+          if (previous !== undefined && /locked|busy/i.test(String(e))) writeFileSync(lock, previous);
+          else unlinkSync(lock);
+        } catch {
+          // already gone
+        }
       }
+      if (/locked|busy/i.test(String(e))) return undefined;
       throw e;
     }
   }
@@ -520,9 +586,10 @@ export class Store {
     try {
       this.db.close();
     } finally {
+      // only a lock that still holds our pid is ours to remove
       if (this.lockPath && existsSync(this.lockPath)) {
         try {
-          unlinkSync(this.lockPath);
+          if (Number.parseInt(readFileSync(this.lockPath, "utf8").trim(), 10) === process.pid) unlinkSync(this.lockPath);
         } catch {
           // gone
         }

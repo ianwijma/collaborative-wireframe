@@ -106,5 +106,10 @@ Note (2026-12-21): D9–D29 are now written into docs/spec-v1.md (storage schema
 | 95 | (OQ-74) Automatic checkpoints are hidden in the timeline UI. | plan-m5 |
 | 96 | (OQ-77) Redo is lost on restart; undo survives. | plan-m5 |
 | 97 | (lead) Other plan-m5 defaults accepted as written: OQ-68–70, 72, 75, 76, 78–87. | plan-m5 |
+| 98 | (OQ-88) The public share link is view only: its own token, one doc. | plan-m6 |
+| 99 | (OQ-91) Only edits on the shared doc reset the 60-min share timer; viewer activity never does. | plan-m6 |
+| 100 | (OQ-92) Viewers are invisible and see no presence. | plan-m6 |
+| 101 | (OQ-93) The share card shows "Expires in N min". | plan-m6 |
+| 102 | (lead) Other plan-m6 defaults accepted as written: OQ-89, 90, 94–106. | plan-m6 |
 
 Note (2026-12-21): D40–D47 written into docs/spec-v1.md; D42 and D45 are listed under "Approved requests" in docs/iw-requirements.md.
