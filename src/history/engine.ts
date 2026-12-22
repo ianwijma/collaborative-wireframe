@@ -17,6 +17,7 @@ import { NotUndoable, type CheckpointKind, type OriginKind, type TimelineRow } f
 import { generateFor } from "../wf/generate.js";
 import { entryDiff, entryDiffLive, type EntryDiff } from "./diff.js";
 import {
+  CANVAS_ID,
   CANVAS_KEYS,
   applyWrites,
   planUndo,
@@ -86,7 +87,8 @@ export function markUndone(doc: HostedDoc, entry: number): void {
 export function currentState(doc: HostedDoc): CurrentState {
   return stateOfDoc(doc.ydoc, (container, id, seq) => {
     const { screen, variant } = splitContainer(container);
-    if ((doc.lastHumanEdit(screen, variant, id)?.seq ?? -1) > seq) return true;
+    const seen = id === CANVAS_ID ? doc.lastHumanCanvasSeq(container) : doc.lastHumanEdit(screen, variant, id)?.seq;
+    if ((seen ?? -1) > seq) return true;
     // the index forgets human deletes after a restart (OQ-82): the timeline still knows who touched the element
     const store = doc.store;
     if (!store || !doc.docId || store.isClosed) return false;
@@ -109,6 +111,7 @@ export interface Candidate {
 export function* candidates(doc: HostedDoc, pred: (row: TimelineRow) => boolean, max = 400): Generator<Candidate> {
   const store = doc.store!;
   const docId = doc.docId!;
+  // the rows of an undo must include the newest buffered ones (read-only views use `undoState`, which never flushes)
   doc.rec.flush();
   const compacted = store.getDocById(docId)?.compactedThrough ?? 0;
   const cur = currentState(doc);
@@ -212,6 +215,8 @@ export interface ListOptions {
   author?: string;
   /** also list variant copies and structure deletes (the UI does not) */
   structure?: boolean;
+  /** default true: write the buffered rows first; false for read-only views */
+  flush?: boolean;
 }
 
 function authorOut(doc: HostedDoc, id: string, cache: Map<string, AuthorOut>): AuthorOut {
@@ -233,7 +238,8 @@ function authorMatches(a: AuthorOut, want: string): boolean {
 export function listEntries(doc: HostedDoc, opts: ListOptions = {}): EntryOut[] {
   const store = doc.store!;
   const docId = doc.docId!;
-  doc.rec.flush();
+  // the history GET passes `flush: false`: a read does not defeat the recorder's coalescing (buffered rows show up within 500 ms)
+  if (opts.flush !== false) doc.rec.flush();
   const limit = opts.limit ?? 50;
   const rows = store.listTimeline(docId, { limit: 2000 });
   const counts = store.entryElementCounts(docId, rows.at(-1)?.entry ?? 0);
@@ -366,11 +372,11 @@ function applyPlan(doc: HostedDoc, plan: Plan, author: string, summary: string):
 }
 
 /** The redo stack of an author after dropping what the author's next non-undo edit made stale. */
-function redoStack(doc: HostedDoc, author: string): number[] {
+function redoStack(doc: HostedDoc, author: string, flush = true): number[] {
   const st = stateOf(doc);
   const stack = st.redo.get(author) ?? [];
   if (stack.length === 0) return stack;
-  doc.rec.flush();
+  if (flush) doc.rec.flush();
   const oldest = stack[0]!;
   let latest = 0;
   for (const r of doc.store!.listTimeline(doc.docId!, { limit: 300 })) {
@@ -452,30 +458,44 @@ export interface UndoState {
 /** What the Undo / Undo Claude / Redo buttons can do now (for one human; without `user` only the Claude numbers). */
 export function undoState(doc: HostedDoc, user?: string): UndoState {
   const author = user === undefined ? undefined : `human:${user}`;
+  const store = doc.store!;
+  const docId = doc.docId!;
+  // No flush and no rebuild (a GET runs often): the answer comes from the stored metadata (kind, author, undo reach),
+  // the in-memory "undone" set and, for entries this process still holds, their diff against the doc as it is now.
+  // Only an actual undo rebuilds an entry from storage.
+  const compacted = store.getDocById(docId)?.compactedThrough ?? 0;
+  const rows = store.listTimeline(docId, { limit: 400 });
+  const st = stateOf(doc);
+  let cur: CurrentState | undefined;
+  const open = (row: TimelineRow): boolean => {
+    if (row.fromSeq <= compacted || !UNDOABLE_KINDS.has(row.originKind) || st.undone.has(row.entry)) return false;
+    const live = entryDiffLive(doc, row.entry);
+    if (!live) return true;
+    return planUndo((cur ??= currentState(doc)), live).writes.length > 0;
+  };
   let canUndo = false;
-  if (author !== undefined) {
-    for (const c of candidates(doc, (r) => r.authorId === author)) {
-      if (c.plan.writes.length > 0) {
-        canUndo = true;
-        break;
-      }
-    }
-  }
+  if (author !== undefined) canUndo = rows.some((r) => r.authorId === author && open(r));
   let canRedo = false;
   if (author !== undefined) {
-    const stack = redoStack(doc, author);
+    const stack = redoStack(doc, author, false);
     for (let i = stack.length - 1; i >= 0 && !canRedo; i--) {
-      const diff = entryDiff(doc, stack[i]!);
-      if (diff && planUndo(currentState(doc), diff).writes.length > 0) canRedo = true;
+      const diff = entryDiffLive(doc, stack[i]!);
+      if (diff && planUndo((cur ??= currentState(doc)), diff).writes.length > 0) canRedo = true;
     }
   }
   let llmCount = 0;
-  for (const c of candidates(doc, (r) => r.authorId.startsWith("llm:"))) {
-    if (c.plan.writes.length > 0) llmCount++;
+  let scanned = 0;
+  for (const r of rows) {
+    if (!r.authorId.startsWith("llm:")) continue;
+    if (++scanned > LLM_SCAN) break;
+    if (open(r)) llmCount++;
     if (llmCount >= 99) break;
   }
   return { canUndo, canRedo, llmCount, canUndoLlm: llmCount > 0 };
 }
+
+/** `undoState` looks at the newest this many LLM entries */
+export const LLM_SCAN = 50;
 
 /** The LLM's own newest entry that still has something to undo (D11), with its plan. */
 export function newestOwnUndo(doc: HostedDoc, author: string): Candidate | undefined {
@@ -654,11 +674,6 @@ export function restore(
     }
     const result: RestoreResult = { changed: 0, containers: [] };
     if (diffs.length === 0) return result;
-    const taken = new Set<string>();
-    for (const c of allContainers(doc.ydoc)) {
-      const v = getVariant(doc.ydoc, c.screen, c.variant);
-      if (v) for (const id of getVariantElements(v).keys()) taken.add(id);
-    }
     doc.withCall(a.author, "restore", a.summary ?? `Restore: ${point.label}`, () => {
       doc.ydoc.transact(() => {
         for (const d of diffs) {
@@ -671,8 +686,8 @@ export function restore(
             changed++;
           }
           for (const el of d.added) {
-            // an id that lives in another container now stays there
-            if (taken.has(el.id)) continue;
+            // ids repeat across variants (spec §3.1): only this container matters
+            if (map.has(el.id)) continue;
             map.set(el.id, plainToElement(el));
             changed++;
           }
@@ -744,7 +759,7 @@ export function history(host: DocHost, docName: string, a: { user?: string; limi
   const doc = needDoc(host, docName);
   const warning = doc.warning;
   return {
-    entries: listEntries(doc, { limit: a.limit ?? 200 }),
+    entries: listEntries(doc, { limit: a.limit ?? 200, flush: false }),
     checkpoints: listCheckpoints(doc),
     undo: undoState(doc, a.user),
     mirrorChanged: doc.mirrorChanged().map((c) => ({ screen: c.screen, variant: c.variant, ...(c.part !== undefined ? { part: c.part } : {}), path: c.path })),

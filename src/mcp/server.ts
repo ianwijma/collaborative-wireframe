@@ -263,8 +263,9 @@ export async function runStdio(opts: DocHostOptions = {}): Promise<void> {
   const shutdown = async (): Promise<void> => {
     if (closing) return;
     closing = true;
-    saveAll();
+    // the HTTP/WS server stops and the buffers are flushed before the store closes
     await ctx.host.close().catch(() => undefined);
+    saveAll();
     process.exit(0);
   };
   process.stdin.on("end", () => void shutdown());

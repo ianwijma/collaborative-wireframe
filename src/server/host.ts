@@ -48,7 +48,7 @@ export const DEFAULT_DOC = "default";
 const DOC_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 
 export function isValidDocName(name: string): boolean {
-  return DOC_NAME.test(name);
+  return DOC_NAME.test(name) && !/^\.+$/.test(name);
 }
 
 /** R5: how many human delete records are kept for stale-base rejection */
@@ -208,6 +208,11 @@ export interface HostedDocOptions {
 export class HostedDoc {
   /** in-memory counter, +1 per transaction with changes, any origin (OQ-32); starts at `docs.last_seq` on load */
   seq = 0;
+  /**
+   * the seq this doc was loaded at. `variantAdded` and `humanDeleted` are memory-only: a `base` older than this
+   * cannot be checked against them, so such checks reject it as stale (the LLM re-reads).
+   */
+  loadSeq = 0;
   /** `docs.id` in the store (set when the doc is stored) */
   docId: string | undefined;
   store: Store | undefined;
@@ -229,6 +234,8 @@ export class HostedDoc {
   private readonly canvasPlain = new Map<string, Canvas>();
   /** containers whose canvas the current transaction touched */
   private canvasTouched = new Set<string>();
+  /** `<screen>/<variant>` -> seq of the last human change to the container canvas (memory; after a restart the timeline answers) */
+  private readonly humanCanvas = new Map<string, number>();
   readonly sync: SyncDoc;
   /** §6a rule 2: `<screen>/<variant>/<id>` -> the last transaction (any origin) that touched the element */
   readonly elementEdits = new Map<string, ElementEdit>();
@@ -836,8 +843,15 @@ export class HostedDoc {
     });
   }
 
+  /** `base` is older than this process's load of the doc: memory-only records (human deletes, variant authors) do not reach back that far. */
+  baseBeforeLoad(base: number): boolean {
+    return base < this.loadSeq;
+  }
+
   /** Of the variants of `screenId` named by `variantIds`, those a human added after `base` (the LLM never saw them). */
   humanVariantsAddedSince(screenId: string, variantIds: readonly string[], base: number): string[] {
+    // the records are memory-only: a base from before the load cannot be trusted
+    if (this.baseBeforeLoad(base)) return [...variantIds];
     return variantIds.filter((id) => {
       const added = this.variantAdded.get(`${screenId}/${id}`);
       return added !== undefined && added.seq > base && isHumanAuthor(added.author);
@@ -911,7 +925,8 @@ export class HostedDoc {
         const states = this.sync.awareness.getStates();
         for (const cid of ids) {
           const st = states.get(cid);
-          if (isAwarenessState(st) && st.user.kind === "human" && st.user.id) return st.user.id;
+          // a browser socket is always a human: an id that is not a plain id (`llm:x`) becomes `anon`
+          if (isAwarenessState(st) && st.user.kind === "human" && st.user.id) return USER_ID.test(st.user.id) ? st.user.id : "anon";
         }
       }
     }
@@ -921,6 +936,11 @@ export class HostedDoc {
   /** The last transaction that touched this element, any author; undefined if none since the host started. */
   elementEdit(screenId: string, variantId: string, id: string): ElementEdit | undefined {
     return this.elementEdits.get(`${screenId}/${variantId}/${id}`);
+  }
+
+  /** The seq of the last human change to the canvas of a container since the host started, if any. */
+  lastHumanCanvasSeq(container: string): number | undefined {
+    return this.humanCanvas.get(container);
   }
 
   /** D11: the last human change to this element (also a delete); undefined if none since the host started. */
@@ -1015,7 +1035,7 @@ export class HostedDoc {
   /** Human users are upserted from awareness name and colour (D22). */
   private noteHuman(u: { id: string; name: string; color: string }): void {
     const store = this.store;
-    if (!store || store.isClosed || !u.id || !u.name) return;
+    if (!store || store.isClosed || !u.id || !u.name || !USER_ID.test(u.id)) return;
     const sig = `${u.name}|${u.color}`;
     if (this.knownHumans.get(u.id) === sig) return;
     this.knownHumans.set(u.id, sig);
@@ -1076,10 +1096,11 @@ export class HostedDoc {
     if (replayRow) {
       this.suggestionApplied = false;
       const entry = this.store && this.docId ? this.store.entryAt(this.docId, replayRow.seq)?.entry : undefined;
-      this.rec.replay(entry, { ops, touched });
+      this.rec.replay(entry, { ops, touched, canvases });
       return;
     }
     const authorId = origin === "system" ? this.lastStoreAuthor : storeAuthorId(this.authorOf(origin));
+    if (!authorId.startsWith("llm:")) for (const c of canvases) this.humanCanvas.set(c.container, this.seq);
     const hasEdits = touched.length > 0 || canvases.length > 0;
     const kind = this.kindFor(origin, hasEdits, authorId, structure);
     this.suggestionApplied = false;
@@ -1145,7 +1166,7 @@ export class HostedDoc {
 
   /** The warning every MCP result carries when this process runs without saving (another process owns the data dir). */
   get warning(): string | undefined {
-    return this.store?.warning;
+    return this.store?.warning ?? this.rec.warning;
   }
 
   /** Every awareness state with a `user`: the humans' tabs and the LLM. */
@@ -1265,7 +1286,10 @@ export class DocHost {
 
   /** The warning to put in every MCP result (this process does not save), if any. */
   get warning(): string | undefined {
-    return this.opts.store?.warning;
+    const store = this.store.warning;
+    if (store) return store;
+    for (const doc of this.docs.values()) if (doc.warning) return doc.warning;
+    return undefined;
   }
 
   has(name: string): boolean {
@@ -1300,6 +1324,7 @@ export class DocHost {
       const rest = updates.filter((u) => u.seq > meta.elementEditsSeq);
       if (rest.length > 0) hosted.replayRows(rest, meta.lastSeq);
       hosted.seq = meta.lastSeq;
+      hosted.loadSeq = meta.lastSeq;
     } else {
       const ydoc = createDoc(name);
       addScreen(ydoc, { name: "Screen 1" });

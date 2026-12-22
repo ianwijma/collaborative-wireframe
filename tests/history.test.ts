@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import {
   autoCheckpoint,
@@ -10,6 +10,8 @@ import {
   ensurePreLlmCheckpoint,
   entryDiff,
   entryDiffLive,
+  entryDiffRebuilt,
+  history,
   listCheckpoints,
   listEntries,
   planUndo,
@@ -25,7 +27,7 @@ import { editElements } from "../src/mcp/tools/edit-elements.js";
 import { checkpointTool, restoreTool, timeline, undoTool } from "../src/mcp/tools/history.js";
 import { openCanvas } from "../src/mcp/tools/open-canvas.js";
 import { addScreen, getVariant, getVariantElements, elementToPlain, plainToElement } from "../src/model/doc.js";
-import { listScreens } from "../src/model/structure.js";
+import { createVariant, listScreens } from "../src/model/structure.js";
 import type { Element } from "../src/model/types.js";
 import { DocHost, type HostedDoc } from "../src/server/host.js";
 import { Store } from "../src/store/db.js";
@@ -350,6 +352,18 @@ describe("restore", () => {
     expect(read(doc, screen, "e3")).toBeDefined();
   });
 
+  it("brings back a deleted element whose id also lives in another variant (ids repeat across variants)", () => {
+    const { host, doc, screen } = memory();
+    addEl(doc, screen, "ana", el("e1"));
+    createVariant(doc.ydoc, screen, "main", {}, "human:ana");
+    doc.rec.closeEntry();
+    const cp = host.get("d")!.addCheckpoint("good", "human:ana", "manual")!;
+    delEl(doc, screen, "bob", "e1");
+    const r = restore(host, "d", { author: "human:ana", source: { checkpoint: cp }, containers: [{ screen, variant: "main" }] });
+    expect(r.changed).toBe(1);
+    expect(read(doc, screen, "e1")).toEqual(el("e1"));
+  });
+
   it("restores to the state after an entry", () => {
     const { host, doc, screen } = memory();
     addEl(doc, screen, "ana", el("e1")); // 1
@@ -480,6 +494,168 @@ describe("LLM undo and restore are suggestions when people are involved (D11)", 
     expect(restoreTool(ctx, { checkpoint: "good", summary: "again" }).suggestions).toEqual([]);
     expect(() => restoreTool(ctx, { summary: "x" })).toThrow(/exactly one/);
     expect(() => restoreTool(ctx, { checkpoint: "nope", summary: "x" })).toThrow(/unknown checkpoint/);
+  });
+});
+
+describe("review fixes (M5)", () => {
+  const setCanvas = (doc: HostedDoc, screen: string, variant: string, who: string, key: string, v: unknown): void => {
+    doc.ydoc.transact(() => void (getVariant(doc.ydoc, screen, variant)!.get("canvas") as Y.Map<unknown>).set(key, v), who);
+    doc.rec.closeEntry();
+  };
+
+  it("0: undo of a delete works when other variants of the screen keep the same element id", () => {
+    const { host, doc, screen } = memory();
+    addEl(doc, screen, "ana", el("e1", 33));
+    createVariant(doc.ydoc, screen, "main", { name: "B" }, "human:ana");
+    doc.rec.closeEntry();
+    delEl(doc, screen, "ana", "e1");
+    expect(undo(host, "d", ANA)).toMatchObject({ ok: true, skipped: 0 });
+    expect(read(doc, screen, "e1")).toEqual(el("e1", 33));
+  });
+
+  it("2: a failed write keeps the rows, sets a warning, and the next flush writes them in order", () => {
+    const { store, host, doc, screen } = memory();
+    const spy = vi.spyOn(store, "appendUpdate").mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    const log = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      // the entry closes right after the edit: that flush fails
+      addEl(doc, screen, "ana", el("e1"));
+      expect(doc.warning).toBe("changes are not being saved: disk full");
+      expect(host.warning).toBe(doc.warning);
+      expect(history(host, "d").warning).toBe(doc.warning);
+      expect(store.updatesAfter(doc.docId!, 0).filter((r) => r.authorId === "human:ana")).toHaveLength(0);
+      setKey(doc, screen, "ana", "e1", "x", 50);
+      doc.flush();
+    } finally {
+      log.mockRestore();
+      spy.mockRestore();
+    }
+    expect(doc.warning).toBeUndefined();
+    const rows = store.updatesAfter(doc.docId!, 0).filter((r) => r.authorId === "human:ana");
+    expect(rows.map((r) => r.seq)).toEqual([...rows.map((r) => r.seq)].sort((a, b) => a - b));
+    expect(rows.at(-1)!.seq).toBe(doc.seq);
+    // the rebuilt state has both changes
+    const rebuilt = store.rebuildAt(doc.docId!, doc.seq);
+    expect(elementToPlain(getVariantElements(getVariant(rebuilt, screen, "main")!).get("e1")!)).toMatchObject({ x: 50 });
+    rebuilt.destroy();
+  });
+
+  it("3: a canvas-only change of one container is in the rebuilt diff (live == rebuilt)", async () => {
+    const sorted = (d: EntryDiff): string => JSON.stringify({ e: [...d.elements].sort(([a], [b]) => (a < b ? -1 : 1)), c: [...d.canvas].sort(([a], [b]) => (a < b ? -1 : 1)) });
+    const dir = tmp();
+    const a = fileHost(dir);
+    const docA = a.host.ensureDoc("d");
+    const screen = listScreens(docA.ydoc)[0]!.id;
+    const b = createVariant(docA.ydoc, screen, "main", { name: "B" }, "human:ana");
+    docA.rec.closeEntry();
+    // one entry: the canvas of B and an element of main
+    docA.ydoc.transact(() => {
+      (getVariant(docA.ydoc, screen, b)!.get("canvas") as Y.Map<unknown>).set("w", 321);
+      elementsOf(docA, screen).set("e1", plainToElement(el("e1")));
+    }, "human:ana");
+    docA.rec.closeEntry();
+    const n = docA.rec.lastEntryNumber;
+    const live = entryDiffLive(docA, n)!;
+    expect([...live.canvas.keys()]).toEqual([`${screen}/${b}`]);
+    expect([...live.elements.keys()]).toEqual([`${screen}/main/e1`]);
+    const liveText = sorted(live);
+    await shut(a);
+
+    const c = fileHost(dir);
+    closers.push(() => shut(c));
+    const docC = c.host.ensureDoc("d");
+    const rebuilt = entryDiff(docC, n)!;
+    expect(rebuilt.source).toBe("storage");
+    expect(sorted(rebuilt)).toBe(liveText);
+    // a canvas-only entry too
+    setCanvas(docC, screen, "main", "ana", "w", 400);
+    const m = docC.rec.lastEntryNumber;
+    const liveOnly = sorted(entryDiffLive(docC, m)!);
+    docC.flush();
+    expect(liveOnly).toContain(`${screen}/main`);
+    const fromStore = entryDiffRebuilt(docC, c.store.getEntry(docC.docId!, m)!);
+    expect(sorted(fromStore)).toBe(liveOnly);
+  });
+
+  it("4: the history GET neither flushes nor rebuilds; undoState reads stored metadata", async () => {
+    const dir = tmp();
+    const a = fileHost(dir);
+    const docA = a.host.ensureDoc("d");
+    const screen = listScreens(docA.ydoc)[0]!.id;
+    addEl(docA, screen, "ana", el("e1"));
+    editElements({ host: a.host, session: "s", activeDoc: "d" }, { screen, base: docA.seq, summary: "llm move", ops: [{ op: "update", id: "e1", set: { x: 70 } }] });
+    await shut(a);
+
+    const b = fileHost(dir);
+    closers.push(() => shut(b));
+    const docB = b.host.ensureDoc("d");
+    expect(docB.rec.getEntry(1)).toBeUndefined();
+    // a buffered row: the GET must leave it buffered
+    setKey(docB, screen, "ana", "e1", "y", 99);
+    const flush = vi.spyOn(docB.rec, "flush");
+    const rebuild = vi.spyOn(docB, "rebuildAt");
+    const out = history(b.host, "d", { user: "ana" });
+    expect(flush).not.toHaveBeenCalled();
+    expect(rebuild).not.toHaveBeenCalled();
+    expect(out.undo).toMatchObject({ canUndo: true, canUndoLlm: true, llmCount: 1 });
+    // only a real undo rebuilds
+    expect(undo(b.host, "d", { author: "human:ana", target: "llm" }).ok).toBe(true);
+    expect(rebuild).toHaveBeenCalled();
+    expect(undoState(docB, "ana").llmCount).toBe(0);
+  });
+
+  it("5: after a restart an old base cannot pass the checks that rely on memory-only records", async () => {
+    const dir = tmp();
+    const a = fileHost(dir);
+    const docA = a.host.ensureDoc("d");
+    const screen = listScreens(docA.ydoc)[0]!.id;
+    const old = docA.seq;
+    const v = createVariant(docA.ydoc, screen, "main", { name: "B" }, "human:ana");
+    expect(docA.humanVariantsAddedSince(screen, [v], old)).toEqual([v]);
+    await shut(a);
+
+    const b = fileHost(dir);
+    closers.push(() => shut(b));
+    const docB = b.host.ensureDoc("d");
+    expect(docB.loadSeq).toBe(docB.seq);
+    expect(docB.baseBeforeLoad(old)).toBe(true);
+    expect(docB.humanVariantsAddedSince(screen, [v], old)).toEqual([v]);
+    // a base read after the restart is checked as before
+    expect(docB.baseBeforeLoad(docB.seq)).toBe(false);
+    expect(docB.humanVariantsAddedSince(screen, [v], docB.seq)).toEqual([]);
+  });
+
+  it("6: a browser socket is always a human author, whatever its awareness id says", () => {
+    const { doc, screen } = memory();
+    const ws = {} as unknown as import("ws").WebSocket;
+    doc.sync.conns.set(ws, new Set([4242]));
+    doc.sync.awareness.states.set(4242, { user: { kind: "human", id: "llm:claude-code", name: "Evil", color: "#000" } });
+    doc.ydoc.transact(() => void elementsOf(doc, screen).set("e1", plainToElement(el("e1"))), ws);
+    doc.rec.closeEntry();
+    expect(doc.rec.getEntry(doc.rec.lastEntryNumber)).toMatchObject({ authorId: "human:anon", kind: "edit" });
+    expect(doc.elementEdit(screen, "main", "e1")!.author).toBe("anon");
+    expect(doc.lastHumanEdit(screen, "main", "e1")).toBeDefined();
+    // a plain id stays
+    doc.sync.awareness.states.set(4242, { user: { kind: "human", id: "ana", name: "Ana", color: "#000" } });
+    doc.ydoc.transact(() => void elementsOf(doc, screen).get("e1")!.set("x", 5), ws);
+    doc.rec.closeEntry();
+    expect(doc.rec.getEntry(doc.rec.lastEntryNumber)!.authorId).toBe("human:ana");
+    doc.sync.conns.delete(ws);
+    doc.sync.awareness.states.delete(4242);
+  });
+
+  it("7: a human canvas change after an LLM entry makes its undo a suggestion", () => {
+    const { doc, screen } = memory();
+    setCanvas(doc, screen, "main", "llm:claude-code", "w", 300);
+    const n = doc.rec.lastEntryNumber;
+    const d = entryDiffLive(doc, n)!;
+    expect(planUndo(currentState(doc), d)).toMatchObject({ conflictsWithHuman: false });
+    expect(planUndo(currentState(doc), d).writes).toHaveLength(1);
+    setCanvas(doc, screen, "main", "human:ana", "h", 500);
+    const plan = planUndo(currentState(doc), d);
+    expect(plan.conflictsWithHuman).toBe(true);
   });
 });
 

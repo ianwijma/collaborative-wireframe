@@ -12,7 +12,7 @@ import { getVariant, getVariantElements, listElements, plainToElement } from "..
 import { addScreen } from "../src/model/doc.js";
 import { createPart, createVariant, listScreens, renameScreen } from "../src/model/structure.js";
 import type { Element } from "../src/model/types.js";
-import { DocHost, type HostedDoc } from "../src/server/host.js";
+import { DocHost, isValidDocName, type HostedDoc } from "../src/server/host.js";
 import { LOCAL_OWNER, NotUndoable, ORIGIN_KINDS, SCHEMA_VERSION, Store } from "../src/store/db.js";
 import { generateFor } from "../src/wf/generate.js";
 
@@ -500,6 +500,47 @@ describe("mirror files", () => {
     expect(existsSync(join(m.mdir, `home-${second}.wf`))).toBe(false);
   });
 
+  it("renaming a screen to the name of another screen keeps both files and never throws", async () => {
+    const dir = tmp();
+    const m = mirrored(dir);
+    closers.push(() => shut(m));
+    const { screen } = main(m.doc);
+    const other = addScreen(m.doc.ydoc, { name: "B" }).screenId;
+    m.doc.mirror!.writeNow();
+    expect(readdirSync(m.mdir).sort()).toEqual(["b.wf", "screen-1.wf"]);
+    const otherText = generateFor(m.doc.ydoc, other, "main").text;
+    addEl(m.doc, el("e1"), "human:ana");
+    m.doc.mirror!.writeNow();
+
+    renameScreen(m.doc.ydoc, screen, "B", "human:ana");
+    m.doc.mirror!.writeNow();
+    // the screen that owned `b.wf` keeps it; the renamed one gets the id suffix
+    expect(readdirSync(m.mdir).sort()).toEqual(["b-" + screen + ".wf", "b.wf"].sort());
+    expect(readFileSync(join(m.mdir, "b.wf"), "utf8")).toBe(otherText);
+    expect(readFileSync(join(m.mdir, `b-${screen}.wf`), "utf8")).toBe(generateFor(m.doc.ydoc, screen, "main").text);
+    const paths = m.store.mirrorFiles(m.store.getDoc("d")!.id).map((f) => f.path);
+    expect(new Set(paths).size).toBe(2);
+  });
+
+  it("a failing write in the debounce timer is logged and the process keeps running", async () => {
+    const dir = tmp();
+    const m = mirrored(dir);
+    closers.push(() => shut(m));
+    const err = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const set = vi.spyOn(m.store, "setMirrorFile").mockImplementation(() => {
+      throw new Error("UNIQUE constraint failed");
+    });
+    try {
+      addEl(m.doc, el("e1"), "human:ana");
+      m.doc.mirror!.schedule();
+      await new Promise((r) => setTimeout(r, 60));
+      expect(err.mock.calls.some((c) => String(c[0]).includes("mirror write failed"))).toBe(true);
+    } finally {
+      set.mockRestore();
+      err.mockRestore();
+    }
+  });
+
   it("flags a file edited outside the app, on load and on a check, and imports or ignores it", async () => {
     const dir = tmp();
     const a = mirrored(dir);
@@ -578,6 +619,21 @@ describe("lock fallback", () => {
     const third = Store.open({ home });
     closers.push(() => third.close());
     expect(third.warning).toBeUndefined();
+  });
+
+  it("does not take over a lock whose pid is not written yet", () => {
+    const home = tmp();
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "host.lock"), "");
+    const store = Store.open({ home });
+    closers.push(() => store.close());
+    expect(store.persistent).toBe(false);
+    expect(store.warning).toMatch(/another cw process owns/);
+  });
+
+  it("rejects doc names made only of dots", () => {
+    for (const bad of [".", "..", "...", ""]) expect(isValidDocName(bad)).toBe(false);
+    for (const good of ["a.b", ".hidden", "default", "a..b"]) expect(isValidDocName(good)).toBe(true);
   });
 
   it("takes over the lock of a dead process", () => {

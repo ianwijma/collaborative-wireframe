@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -374,7 +374,8 @@ function pidAlive(pid: number): boolean {
 
 /** Takes `<home>/host.lock`; false when a live process holds it (a stale lock of a dead pid is taken over). */
 function takeLock(path: string): boolean {
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // `wx` creates the file atomically; a dead owner's lock is removed once and `wx` tried again
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = openSync(path, "wx");
       writeSync(fd, String(process.pid));
@@ -382,6 +383,7 @@ function takeLock(path: string): boolean {
       return true;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      if (attempt > 0) return false;
       let pid = NaN;
       try {
         pid = Number.parseInt(readFileSync(path, "utf8").trim(), 10);
@@ -389,6 +391,14 @@ function takeLock(path: string): boolean {
         // gone in between: try again
       }
       if (Number.isFinite(pid) && pidAlive(pid)) return false;
+      // a lock whose pid is not written yet (the owner is between create and write) is not stale
+      if (!Number.isFinite(pid)) {
+        try {
+          if (Date.now() - statSync(path).mtimeMs < 2000) return false;
+        } catch {
+          // gone in between
+        }
+      }
       try {
         unlinkSync(path);
       } catch {
@@ -779,7 +789,7 @@ export class Store {
   entryElementCounts(docId: string, from = 0): Map<number, number> {
     const out = new Map<number, number>();
     for (const r of this.all(
-      "SELECT entry, COUNT(*) AS n FROM timeline_elements WHERE doc_id = ? AND entry >= ? GROUP BY entry",
+      "SELECT entry, COUNT(*) AS n FROM timeline_elements WHERE doc_id = ? AND entry >= ? AND element_id <> '@canvas' GROUP BY entry",
       docId,
       from,
     )) {

@@ -41,6 +41,11 @@ export interface ManageVariantsResult {
 /** D11 for structure: variants a human created after `base` were never seen by the LLM; deleting them is refused. */
 export function rejectIfHumanVariants(doc: HostedDoc, base: number, screen: string, variantIds: readonly string[]): void {
   const hit = doc.humanVariantsAddedSince(screen, variantIds, base);
+  if (hit.length > 0 && doc.baseBeforeLoad(base)) {
+    throw new Error(
+      `base ${base} is from before the server restarted, so it cannot be checked for variants a human created. Nothing was applied. Call read_canvas again and work from the current version.`,
+    );
+  }
   if (hit.length > 0) {
     throw new Error(
       `${hit.length === 1 ? "variant was" : "variants were"} created by a human after your last read: ${hit.join(", ")}. Nothing was applied. Call read_canvas again and work from the current version.`,

@@ -129,38 +129,60 @@ export class Mirror {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      this.writeNow();
+      try {
+        this.writeNow();
+      } catch (e) {
+        // a timer must never take the process down: the next change writes again
+        process.stderr.write(`cw: mirror write failed: ${e instanceof Error ? e.message : String(e)}\n`);
+      }
     }, this.o.debounceMs ?? 1000);
     this.timer.unref();
   }
 
   /** Every file the model should have, with its path. Slug clashes get `-<id>`. */
   targets(): Target[] {
-    const out: Target[] = [];
-    const used = new Set<string>();
-    const claim = (base: string, id: string, ext = ".wf"): string => {
-      let name = base;
-      if (used.has(name)) name = `${base}-${id}`;
-      for (let i = 2; used.has(name); i++) name = `${base}-${id}-${i}`;
-      used.add(name);
-      return name + ext;
-    };
+    // a container that already owns a file name keeps it; the clashing one gets the stable `-<id>` suffix
+    const owned = new Map<string, string>();
+    try {
+      for (const r of this.o.store.mirrorFiles(this.o.docId)) owned.set(r.path, `${r.screenId}/${r.variantId}`);
+    } catch {
+      // no rows to go by: the plain order decides
+    }
+    interface Item {
+      screen: string;
+      variant: string;
+      part?: string;
+      base: string;
+      id: string;
+      dir: string;
+      path?: string;
+    }
+    const items: Item[] = [];
     for (const s of listScreens(this.o.ydoc)) {
       const sslug = slug(s.name, "screen");
       for (const v of s.variants) {
-        const file = v.id === s.main ? claim(sslug, s.id) : claim(`${sslug}.${slug(v.name, "variant")}`, `${s.id}-${v.id}`);
-        out.push({ screen: s.id, variant: v.id, path: join(this.dir, file) });
+        items.push(
+          v.id === s.main
+            ? { screen: s.id, variant: v.id, base: sslug, id: s.id, dir: this.dir }
+            : { screen: s.id, variant: v.id, base: `${sslug}.${slug(v.name, "variant")}`, id: `${s.id}-${v.id}`, dir: this.dir },
+        );
       }
     }
-    const partsUsed = new Set<string>();
     for (const p of listParts(this.o.ydoc)) {
-      let name = slug(p.name, "part");
-      if (partsUsed.has(name)) name = `${name}-${p.id}`;
-      for (let i = 2; partsUsed.has(name); i++) name = `${name}-${p.id}-${i}`;
-      partsUsed.add(name);
-      out.push({ screen: partContainerId(p.id), variant: PART_VARIANT, part: p.id, path: join(this.dir, "parts", `${name}.wf`) });
+      items.push({ screen: partContainerId(p.id), variant: PART_VARIANT, part: p.id, base: slug(p.name, "part"), id: p.id, dir: join(this.dir, "parts") });
     }
-    return out;
+    const used = new Set<string>();
+    const claim = (it: Item): void => {
+      let name = it.base;
+      if (used.has(join(it.dir, `${name}.wf`))) name = `${it.base}-${it.id}`;
+      for (let i = 2; used.has(join(it.dir, `${name}.wf`)); i++) name = `${it.base}-${it.id}-${i}`;
+      it.path = join(it.dir, `${name}.wf`);
+      used.add(it.path);
+    };
+    // first the containers that already own their plain name, then the rest in document order
+    for (const it of items) if (owned.get(join(it.dir, `${it.base}.wf`)) === `${it.screen}/${it.variant}`) claim(it);
+    for (const it of items) if (it.path === undefined) claim(it);
+    return items.map((it) => ({ screen: it.screen, variant: it.variant, ...(it.part !== undefined ? { part: it.part } : {}), path: it.path! }));
   }
 
   private hashOf(path: string): string | undefined {
@@ -201,12 +223,20 @@ export class Mirror {
     const wanted = this.targets();
     const keys = new Set<string>();
     const seq = this.o.seq();
+    // First release every file that moves (rename, new slug) or whose container is gone: its path may be the new
+    // path of another container, and `mirror_files.path` is unique. A file is never written over another row's file.
+    const wantedPath = new Map(wanted.map((t) => [`${t.screen}/${t.variant}`, t.path]));
+    for (const [key, row] of rows) {
+      const to = wantedPath.get(key);
+      if (to === row.path) continue;
+      this.removeFile(row.path);
+      store.deleteMirrorFile(this.o.docId, row.screenId, row.variantId);
+      rows.delete(key);
+    }
     for (const t of wanted) {
       const key = `${t.screen}/${t.variant}`;
       keys.add(key);
       const row = rows.get(key);
-      // moved (rename, new slug): the old file goes
-      if (row && row.path !== t.path) this.removeFile(row.path);
       const flagged = row && row.path === t.path && this.flagged.has(t.path);
       if (flagged) continue;
       let text: string;

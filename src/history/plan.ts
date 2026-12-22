@@ -45,11 +45,14 @@ export interface CurrentState {
   element(container: string, id: string): Element | null | undefined;
   /** `undefined`: the container is gone */
   canvas(container: string): Canvas | undefined;
-  /** the id is used by an element somewhere in the doc */
-  idTaken(id: string): boolean;
-  /** a human changed (or deleted) the element after `seq` */
+  /** the id is used by an element of that container (ids repeat across variants: only the container counts) */
+  idTaken(container: string, id: string): boolean;
+  /** a human changed (or deleted) the element after `seq`; `id` = `CANVAS_ID` asks about the container canvas */
   humanAfter(container: string, id: string, seq: number): boolean;
 }
+
+/** `timeline_elements.element_id` of the row that marks an entry changing the canvas of a container. */
+export const CANVAS_ID = "@canvas";
 
 export type Write =
   /** revert some keys of an element */
@@ -133,7 +136,7 @@ export function planUndo(current: CurrentState, diff: PlanDiff): Plan {
         if (differingKeys(cur, d.before).length > 0) skipped.push({ container, id, keys: ["id"] });
         continue;
       }
-      if (current.idTaken(id)) skipped.push({ container, id, keys: ["id"] });
+      if (current.idTaken(container, id)) skipped.push({ container, id, keys: ["id"] });
       else writes.push({ op: "add", container, id, element: d.before });
     } else {
       // updated
@@ -158,6 +161,7 @@ export function planUndo(current: CurrentState, diff: PlanDiff): Plan {
 
   for (const container of [...diff.canvas.keys()].sort()) {
     const d = diff.canvas.get(container)!;
+    if (current.humanAfter(container, CANVAS_ID, diff.toSeq)) human = true;
     const cur = current.canvas(container);
     if (cur === undefined) continue;
     const keys: Array<{ key: CanvasKey; value: unknown }> = [];
@@ -257,8 +261,7 @@ export function syncElement(m: YElement, el: Element): void {
 
 /** A `CurrentState` over a live Y.Doc. `humanAfter` is given by the host index. */
 export function stateOfDoc(ydoc: Y.Doc, humanAfter: CurrentState["humanAfter"]): CurrentState {
-  let ids: Set<string> | undefined;
-  return {
+  const state: CurrentState = {
     element(container, id) {
       const { screen, variant } = splitContainer(container);
       const v = getVariant(ydoc, screen, variant);
@@ -277,22 +280,11 @@ export function stateOfDoc(ydoc: Y.Doc, humanAfter: CurrentState["humanAfter"]):
       }
       return out;
     },
-    idTaken(id) {
-      ids ??= collectIds(ydoc);
-      return ids.has(id);
+    idTaken(container, id) {
+      const el = state.element(container, id);
+      return el !== undefined && el !== null;
     },
     humanAfter,
   };
-}
-
-function collectIds(ydoc: Y.Doc): Set<string> {
-  const ids = new Set<string>();
-  const add = (els: unknown): void => {
-    if (els instanceof Y.Map) for (const k of els.keys()) ids.add(k);
-  };
-  for (const screen of ydoc.getMap<Y.Map<unknown>>("screens").values()) {
-    (screen.get("variants") as Y.Map<Y.Map<unknown>> | undefined)?.forEach((v) => add(v.get("elements")));
-  }
-  for (const part of ydoc.getMap<Y.Map<unknown>>("parts").values()) add(part.get("elements"));
-  return ids;
+  return state;
 }

@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { CANVAS_ID } from "../history/plan.js";
 import type { Canvas, Element } from "../model/types.js";
 import type { OriginKind, Store, WriteOp } from "../store/db.js";
 
@@ -82,6 +83,25 @@ export interface RecorderOptions {
   log?: (line: string) => void;
 }
 
+const CANVAS_ELEMENT_ID = CANVAS_ID;
+/** a failed write is tried again after this long */
+export const RETRY_MS = 2000;
+
+interface Buf {
+  entry: LiveEntry;
+  authorId: string;
+  kind: OriginKind;
+  sessionId: string | null;
+  at: number;
+  updates: Uint8Array[];
+  lastSeq: number;
+}
+
+interface Queue {
+  ops: WriteOp[];
+  elements: Map<string, { entry: number; screen: string; variant: string; id: string }>;
+}
+
 function splitContainer(c: string): [string, string] {
   const i = c.indexOf("/");
   return [c.slice(0, i), c.slice(i + 1)];
@@ -98,13 +118,12 @@ export class Recorder {
   private readonly entries = new Map<number, LiveEntry>();
   private open: LiveEntry | undefined;
   private nextEntry: number;
-  private buf:
-    | { entry: LiveEntry; authorId: string; kind: OriginKind; sessionId: string | null; at: number; updates: Uint8Array[]; lastSeq: number }
-    | undefined;
-  private queue: { ops: WriteOp[]; elements: Map<string, { entry: number; screen: string; variant: string; id: string }> } = {
-    ops: [],
-    elements: new Map(),
-  };
+  private buf: Buf | undefined;
+  private queue: Queue = { ops: [], elements: new Map() };
+  /** buffered rows that are not written yet (a failed write stays here, oldest first) */
+  private readonly backlog: Array<{ b: Buf; q: Queue; appended: boolean }> = [];
+  private writeError: string | undefined;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly calls: CallInfo[] = [];
   private callSeq = 0;
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -227,6 +246,8 @@ export class Recorder {
       if (d) d.after = c.after;
       else entry.canvas.set(c.container, { before: c.before, after: c.after });
       entry.containers.add(c.container);
+      const [screen, variant] = splitContainer(c.container);
+      this.queue.elements.set(`${entry.entry}|${c.container}/${CANVAS_ELEMENT_ID}`, { entry: entry.entry, screen, variant, id: CANVAS_ELEMENT_ID });
     }
     this.queue.ops.push(...u.ops);
 
@@ -245,11 +266,16 @@ export class Recorder {
   }
 
   /** Replaying a stored row on load: only the derived tables are rebuilt (`entry` = the row's timeline entry). */
-  replay(entry: number | undefined, u: Pick<RecordInput, "ops" | "touched">): void {
+  replay(entry: number | undefined, u: Pick<RecordInput, "ops" | "touched"> & { canvases?: RecordInput["canvases"] }): void {
     for (const t of u.touched) {
       if (entry === undefined) continue;
       const [screen, variant] = splitContainer(t.container);
       this.queue.elements.set(`${entry}|${t.container}/${t.id}`, { entry, screen, variant, id: t.id });
+    }
+    for (const c of u.canvases ?? []) {
+      if (entry === undefined) continue;
+      const [screen, variant] = splitContainer(c.container);
+      this.queue.elements.set(`${entry}|${c.container}/${CANVAS_ELEMENT_ID}`, { entry, screen, variant, id: CANVAS_ELEMENT_ID });
     }
     this.queue.ops.push(...u.ops);
   }
@@ -263,19 +289,58 @@ export class Recorder {
     this.guard(() => store.writeBehind({ docId, upToSeq, ops: q.ops, entryElements: [...q.elements.values()] }));
   }
 
-  /** Writes the buffered updates as one row, then the write-behind rows. Safe to call at any time. */
+  /** Set while rows could not be written: they stay buffered and are tried again (MCP results and the history API show it). */
+  get warning(): string | undefined {
+    return this.writeError === undefined ? undefined : `changes are not being saved: ${this.writeError}`;
+  }
+
+  /**
+   * Writes the buffered updates as one row, then the write-behind rows. Safe to call at any time.
+   * A failed write keeps its rows (in order) and is tried again on the next flush and by a retry timer.
+   */
   flush(): void {
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
     const b = this.buf;
-    if (!b) return;
-    this.buf = undefined;
-    const q = this.queue;
-    this.queue = { ops: [], elements: new Map() };
-    const e = b.entry;
+    if (b) {
+      this.buf = undefined;
+      this.backlog.push({ b, q: this.queue, appended: false });
+      this.queue = { ops: [], elements: new Map() };
+    }
+    if (this.backlog.length === 0) return;
     const { store, docId } = this.o;
-    if (!store || !docId || store.isClosed) return;
-    this.guard(() => {
+    if (!store || !docId || store.isClosed) {
+      this.backlog.length = 0;
+      return;
+    }
+    while (this.backlog.length > 0) {
+      const item = this.backlog[0]!;
+      try {
+        this.writeItem(store, docId, item);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.writeError = msg;
+        if (!this.warned) {
+          this.warned = true;
+          (this.o.log ?? ((l) => void process.stderr.write(`${l}\n`)))(`cw: storage write failed: ${msg}`);
+        }
+        if (!this.disposed) {
+          clearTimeout(this.retryTimer);
+          this.retryTimer = setTimeout(() => this.flush(), RETRY_MS);
+          this.retryTimer.unref();
+        }
+        return;
+      }
+      this.backlog.shift();
+    }
+    this.writeError = undefined;
+    this.warned = false;
+  }
+
+  private writeItem(store: Store, docId: string, item: { b: Buf; q: Queue; appended: boolean }): void {
+    const { b, q } = item;
+    const e = b.entry;
+    if (!item.appended) {
       this.o.ensureUser(b.authorId);
       const update = b.updates.length === 1 ? b.updates[0]! : Y.mergeUpdates(b.updates);
       const containers = [...e.containers];
@@ -299,9 +364,14 @@ export class Recorder {
           fromSeq: e.fromSeq,
         },
       });
-      store.writeBehind({ docId, upToSeq: b.lastSeq, ops: q.ops, entryElements: [...q.elements.values()] });
+      item.appended = true;
+    }
+    store.writeBehind({ docId, upToSeq: b.lastSeq, ops: q.ops, entryElements: [...q.elements.values()] });
+    try {
       store.compact(docId);
-    });
+    } catch {
+      // compaction runs again after the next row
+    }
   }
 
   private guard(fn: () => void): void {
@@ -319,5 +389,6 @@ export class Recorder {
     this.disposed = true;
     clearTimeout(this.closeTimer);
     clearTimeout(this.flushTimer);
+    clearTimeout(this.retryTimer);
   }
 }

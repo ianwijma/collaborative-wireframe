@@ -4,7 +4,7 @@ import type { Canvas, Element } from "../model/types.js";
 import type { HostedDoc } from "../server/host.js";
 import type { OriginKind, TimelineRow } from "../store/db.js";
 import { NotUndoable } from "../store/db.js";
-import { sameValue, splitContainer, type CanvasChange, type ElementChange } from "./plan.js";
+import { CANVAS_ID, sameValue, splitContainer, type CanvasChange, type ElementChange } from "./plan.js";
 
 /** One timeline entry with what it did to the elements and canvases. */
 export interface EntryDiff {
@@ -63,8 +63,10 @@ function canvasIn(ydoc: Y.Doc, container: string): Canvas | undefined {
 export function entryDiffRebuilt(doc: HostedDoc, row: TimelineRow): EntryDiff {
   const store = doc.store;
   if (!store || !doc.docId) throw new Error("this doc is not stored");
-  const keys = store.entryElements(doc.docId, row.entry);
-  const containers = new Set(keys.map((k) => `${k.screenId}/${k.variantId}`));
+  const all = store.entryElements(doc.docId, row.entry);
+  const keys = all.filter((k) => k.elementId !== CANVAS_ID);
+  // containers whose canvas the entry changed carry a `@canvas` row; older rows fall back to the entry's own container
+  const containers = new Set(all.filter((k) => k.elementId === CANVAS_ID).map((k) => `${k.screenId}/${k.variantId}`));
   if (row.screenId !== null && row.variantId !== null) containers.add(`${row.screenId}/${row.variantId}`);
   const before = doc.rebuildAt(row.fromSeq - 1);
   const after = doc.rebuildAt(row.toSeq);
@@ -113,7 +115,6 @@ export function entryDiff(doc: HostedDoc, entry: number): EntryDiff | undefined 
   if (hit) return hit;
   const store = doc.store;
   if (!store || !doc.docId) return undefined;
-  doc.rec.flush();
   const row = store.getEntry(doc.docId, entry);
   if (!row) return undefined;
   try {

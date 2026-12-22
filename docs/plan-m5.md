@@ -135,3 +135,5 @@ Unit tests: pure helpers (relative time, entry grouping/filter, menu items).
 | OQ-83 | tech | When is a `pre_llm_edit` checkpoint made? | Before an MCP mutating call only if anything changed since the newest checkpoint. |
 | OQ-84 | tech | Mirror file layout. | `~/.cw/mirrors/<doc>/<screen>.wf`, `<screen>.<variant>.wf`, `parts/<part>.wf` (slugs, `-<id>` on clash). |
 | OQ-85 | tech | PNG crop for scoped reads. | Render the full screen with IW's PNG build, then crop the raster in Node (zlib); SVG crop by `viewBox`. |
+| OQ-86 | user | Timeline label of a human entry after a restart (live ones say "Moved X"). | "Edited N elements", so the timeline needs no full rebuild per entry. |
+| OQ-87 | tech | `base` older than the server start, for checks that use memory-only records (variants a human added, D83 deletes). | Rejected as stale; the LLM re-reads. |
