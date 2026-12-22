@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import type { UndoState } from "./history";
 import { llmNote, llmStatus, useNow, type Peer } from "./presence";
 import type { SyncStatus } from "./sync";
 
@@ -25,7 +26,10 @@ export function TopBar({
   peers,
   phone,
   hint,
+  undo,
 }: {
+  /** the history buttons (desktop) */
+  undo: { state: UndoState; onUndo: () => void; onUndoLlm: () => void; onRedo: () => void };
   /** the menu button and its popup */
   menu: ReactNode;
   /** the screen switcher (takes the free width) */
@@ -90,13 +94,19 @@ export function TopBar({
       </div>
       {!phone && (
         <div className="history">
-          <button type="button" className="btn small" disabled title="Coming in M5">
+          <button type="button" className="btn small" disabled={!undo.state.canUndo} title="Undo your last change" onClick={undo.onUndo}>
             Undo
           </button>
-          <button type="button" className="btn small" disabled title="Coming in M5">
+          <button
+            type="button"
+            className="btn small"
+            disabled={!undo.state.canUndoLlm}
+            title="Undo Claude's last change"
+            onClick={undo.onUndoLlm}
+          >
             Undo Claude
           </button>
-          <button type="button" className="btn small" disabled title="Coming in M5">
+          <button type="button" className="btn small" disabled={!undo.state.canRedo} title="Redo" onClick={undo.onRedo}>
             Redo
           </button>
         </div>

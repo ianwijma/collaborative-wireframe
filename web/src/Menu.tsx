@@ -1,30 +1,26 @@
 import { useEffect, useState } from "react";
 
-export type MenuItemId = "board" | "variants" | "parts" | "wf";
+export type MenuItemId = "board" | "variants" | "parts" | "wf" | "timeline" | "export" | "undo";
 
 interface Item {
-  id: MenuItemId | "timeline" | "export" | "share" | "undo";
+  id: MenuItemId | "share";
   label: string;
   /** shown but not usable yet */
   soon?: string;
 }
 
-/** Wireframes 05 (desktop) and m4-menu (phone): the single menu. */
+/** Wireframes 05 (desktop) and m4-menu (phone): the single menu (D89, M5: Timeline, Undo, Export are live). */
 export function menuItems(phone: boolean): Item[] {
   const live: Item[] = [
     { id: "board", label: "All screens" },
     { id: "variants", label: "Variants" },
     { id: "parts", label: "Parts" },
     { id: "wf", label: "View .wf" },
+    { id: "timeline", label: "Timeline" },
   ];
   return phone
-    ? [...live, { id: "timeline", label: "Timeline", soon: "Coming in M5" }, { id: "undo", label: "Undo my last change", soon: "Coming in M5" }]
-    : [
-        ...live,
-        { id: "timeline", label: "Timeline", soon: "Coming in M5" },
-        { id: "export", label: "Export", soon: "Coming in M5" },
-        { id: "share", label: "Share public link", soon: "Coming in M6" },
-      ];
+    ? [...live, { id: "undo", label: "Undo my last change" }, { id: "export", label: "Export" }]
+    : [...live, { id: "export", label: "Export" }, { id: "share", label: "Share public link", soon: "Coming in M6" }];
 }
 
 export function MenuButton({ phone, onPick }: { phone: boolean; onPick: (id: MenuItemId) => void }) {

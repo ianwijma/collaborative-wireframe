@@ -16,6 +16,7 @@ import {
   requireDoc,
   resolveTarget,
   touchLlm,
+  withCall,
   type HumanEdit,
   type Target,
   type ToolContext,
@@ -61,6 +62,12 @@ type WfGuard = NonNullable<Parameters<typeof applyWf>[5]>;
 /** D11: the `applyWf` guard that throws a HumanEditedError for an element a human changed or deleted after `base`. */
 export function humanGuard(t: Target, base: number): WfGuard {
   return (touched, added, touchedParts = []) => {
+    // human deletes are memory-only: after a restart a stale line of an element deleted before it cannot be told from a new one
+    if (added.length > 0 && t.doc.baseBeforeLoad(base)) {
+      throw new Error(
+        `base ${base} is from before the server restarted and cannot be checked for human deletes. Nothing was applied. Call read_canvas again and work from the current version.`,
+      );
+    }
     const edited = humanEditsSince(t, touched, base);
     // deleting or moving a part instance (or losing lines of it) from a text older than a human edit inside the part
     for (const e of humanEditsIn(t.doc, base, { prefixes: touchedParts.map((p) => `@part:${p}/@part/`) })) {
@@ -126,13 +133,15 @@ export function writeWf(
   const t = resolveTarget(doc, args.screen, args.variant, args.part);
   let r: ReturnType<typeof applyWf>;
   try {
-    r = applyWf(doc.ydoc, t.screenId, t.variantId, args.text, originOf(ctx), humanGuard(t, args.base));
+    r = withCall(ctx, doc, "llm_wf_write", args.summary, () =>
+      applyWf(doc.ydoc, t.screenId, t.variantId, args.text, originOf(ctx), humanGuard(t, args.base)),
+    );
   } catch (e) {
     if (!(e instanceof HumanEditedError)) throw e;
     touchLlm(t);
     return {
       ok: false,
-      base: doc.seq,
+      base: doc.baseSeq,
       diagnostics: [],
       formatted: e.message,
       humanEdited: e.ids,
@@ -141,7 +150,7 @@ export function writeWf(
   }
   if (!r.ok) {
     touchLlm(t);
-    return { ok: false, base: doc.seq, diagnostics: r.diagnostics, formatted: r.formatted };
+    return { ok: false, base: doc.baseSeq, diagnostics: r.diagnostics, formatted: r.formatted };
   }
   touchLlm(t, [...r.applied.updated, ...r.newIds]);
   return {
@@ -149,7 +158,7 @@ export function writeWf(
     applied: { updated: r.applied.updated.map((id) => exposeId(t, id)), added: r.applied.added, deleted: r.applied.deleted },
     newIds: r.newIds.map((id) => exposeId(t, id)),
     deleted: r.deleted.map((id) => exposeId(t, id)),
-    base: doc.seq,
+    base: doc.baseSeq,
     diagnostics: [],
     ...(args.comment_id !== undefined && commentExists(doc.ydoc, args.comment_id) ? { comment_id: args.comment_id } : {}),
   };

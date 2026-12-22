@@ -5,6 +5,8 @@ import { idsInRegion } from "../../model/comments.js";
 import { sortedVariantIds } from "../../model/doc.js";
 import { threadById, type ThreadOut } from "../threads.js";
 import type { Diagnostic } from "../../iw/types.js";
+import { renderExport } from "../../iw/export.js";
+import { imageBlock, McpContent } from "../content.js";
 import {
   exposeId,
   exposedDiagnostics,
@@ -20,10 +22,14 @@ import {
 
 export const readCanvasDescription =
   'Read one screen/variant (or a part). format "wf" (default) returns the generated .wf text plus the element list; "elements" returns only the list. Element ids are "<screen>/<variant>/<id>"; ids are not in the text (lines map to elements via `line`). `base` is the value to pass to the next edit. `diagnostics` are IW layout/syntax problems of the current content, each with the elementId on that line. scope "selection" reads the screen/variant the most recent human is looking at and lists only the elements they have selected (`text` stays the whole screen); use it for "this", "here", "that button". scope {comment: id} reads the comment\'s screen/variant, lists the elements in its marked area plus the ones it was anchored to, and returns the thread as `comment`. ' +
-  'part: id or name of a shared part to read it instead of a screen (excludes screen/variant). A screen that uses parts has `instances: [{id, partId, rect}]` and the part\'s elements inlined in `elements` with readOnly:true and ids "<screen>/<variant>/<partId>:<id>"; change those through the part. variant "*" returns {variants: [...]}: every variant of the screen, to compare them.';
+  'part: id or name of a shared part to read it instead of a screen (excludes screen/variant). A screen that uses parts has `instances: [{id, partId, rect}]` and the part\'s elements inlined in `elements` with readOnly:true and ids "<screen>/<variant>/<partId>:<id>"; change those through the part. variant "*" returns {variants: [...]}: every variant of the screen, to compare them. ' +
+  'format "png" returns an image of the screen as it looks (use it to check the look; wf is cheaper for structure) plus {screen, variant, base, size, crop?}; format "svg" returns the SVG text. With scope "selection" or {comment} the image is cropped to the selected/marked area plus 16 px (an empty selection returns the whole canvas with a note). png and svg do not support variant "*".';
 
 export const readCanvasShape = {
-  format: z.enum(["wf", "elements"]).default("wf").describe('"wf" (default) or "elements" (no text)'),
+  format: z
+    .enum(["wf", "elements", "png", "svg"])
+    .default("wf")
+    .describe('"wf" (default), "elements" (no text), "png" (an image of the screen) or "svg" (SVG text)'),
   screen: z.string().optional().describe("Screen id or name. Default: the first screen."),
   variant: z
     .string()
@@ -81,7 +87,7 @@ export interface ReadAllVariantsResult {
 }
 
 type Args = {
-  format?: "wf" | "elements" | undefined;
+  format?: "wf" | "elements" | "png" | "svg" | undefined;
   screen?: string | undefined;
   variant?: string | undefined;
   part?: string | undefined;
@@ -124,7 +130,7 @@ function describe(t: Target, format: "wf" | "elements", only?: Set<string>, comm
   const result: ReadCanvasResult = {
     screen: t.screenId,
     variant: t.variantId,
-    base: doc.seq,
+    base: doc.baseSeq,
     size: canvasSize(snap.canvas),
     elements: [...own, ...inlined].sort((a, b) => a.line - b.line),
     diagnostics: exposedDiagnostics(t, snap),
@@ -163,7 +169,54 @@ export function readCanvas(ctx: ToolContext, args: Args): ReadCanvasResult {
       only = new Set();
     }
   } else t = resolveTarget(doc, args.screen, args.variant, args.part);
-  return describe(t, args.format ?? "wf", only, comment);
+  return describe(t, args.format === "elements" ? "elements" : "wf", only, comment);
+}
+
+export interface RenderedCanvasInfo {
+  screen: string;
+  variant: string;
+  part?: string;
+  base: number;
+  /** pixel size of the image */
+  size: { w: number; h: number };
+  /** the cropped area in canvas px (padding included); absent for the whole canvas */
+  crop?: Rect;
+  note?: string;
+  diagnostics?: ReadCanvasResult["diagnostics"];
+  comment?: ThreadOut;
+}
+
+/** Bounding box of rects. */
+function union(rects: Rect[]): Rect {
+  const x1 = Math.min(...rects.map((r) => r.x));
+  const y1 = Math.min(...rects.map((r) => r.y));
+  const x2 = Math.max(...rects.map((r) => r.x + r.w));
+  const y2 = Math.max(...rects.map((r) => r.y + r.h));
+  return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+}
+
+/** `read_canvas` with format png or svg (D9): the flattened .wf rendered by IW; scopes selection and {comment} are cropped. */
+export function readCanvasImage(ctx: ToolContext, args: Args & { format: "png" | "svg" }): McpContent {
+  if (args.variant === "*") throw new Error('variant "*" supports the formats "wf" and "elements" only');
+  const info = readCanvas(ctx, { ...args, format: "elements" });
+  const doc = requireDoc(ctx);
+  let note: string | undefined;
+  let crop: Rect | undefined;
+  if (typeof args.scope === "object" || args.scope === "selection") {
+    const rects = info.elements.map((e) => e.rect);
+    if (info.comment) rects.push(info.comment.region);
+    if (rects.length > 0) crop = union(rects);
+    else note = args.scope === "selection" ? "nothing is selected: the whole canvas is shown" : "the comment marks no area: the whole canvas is shown";
+  }
+  const r = renderExport(doc.ydoc, info.screen, info.variant, args.format, crop ? { crop } : {});
+  const meta: RenderedCanvasInfo = { screen: info.screen, variant: info.variant, base: info.base, size: { w: r.width, h: r.height } };
+  if (info.part !== undefined) meta.part = info.part;
+  if (r.crop) meta.crop = r.crop;
+  if (note) meta.note = note;
+  if (info.diagnostics.length > 0) meta.diagnostics = info.diagnostics;
+  if (info.comment) meta.comment = info.comment;
+  if (args.format === "png") return new McpContent([imageBlock(r.data), { type: "text", text: JSON.stringify(meta) }]);
+  return new McpContent([{ type: "text", text: JSON.stringify({ ...meta, svg: r.data.toString("utf8") }) }]);
 }
 
 /** variant "*": one entry per variant of the screen, main first, then by creation (for compare). */
@@ -177,12 +230,13 @@ export function readAllVariants(ctx: ToolContext, args: Args): ReadAllVariantsRe
   const ordered = [main, ...ids.filter((id) => id !== main)];
   return {
     screen: first.screenId,
-    base: doc.seq,
-    variants: ordered.map((v) => describe(resolveTarget(doc, first.screenId, v), args.format ?? "wf")),
+    base: doc.baseSeq,
+    variants: ordered.map((v) => describe(resolveTarget(doc, first.screenId, v), args.format === "elements" ? "elements" : "wf")),
   };
 }
 
-/** The `read_canvas` tool: `variant: "*"` reads every variant, anything else one. */
-export function readCanvasTool(ctx: ToolContext, args: Args): ReadCanvasResult | ReadAllVariantsResult {
+/** The `read_canvas` tool: `variant: "*"` reads every variant, anything else one; png and svg render it. */
+export function readCanvasTool(ctx: ToolContext, args: Args): ReadCanvasResult | ReadAllVariantsResult | McpContent {
+  if (args.format === "png" || args.format === "svg") return readCanvasImage(ctx, { ...args, format: args.format });
   return args.variant === "*" ? readAllVariants(ctx, args) : readCanvas(ctx, args);
 }

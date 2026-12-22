@@ -2,7 +2,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createContext, createMcpServer } from "../src/mcp/server.js";
-import type { ToolContext } from "../src/mcp/context.js";
+import { originOf, type ToolContext } from "../src/mcp/context.js";
 import { listComments } from "../src/mcp/tools/comments.js";
 import { editElements, type EditOp } from "../src/mcp/tools/edit-elements.js";
 import { getContext } from "../src/mcp/tools/get-context.js";
@@ -99,7 +99,7 @@ describe("manage_screens", () => {
     manageScreens(ctx, { action: "add", name: "Two", summary: "x" });
     manageScreens(ctx, { action: "duplicate", screen: "Two", summary: "x" });
     expect(doc.seq).toBe(before + 2);
-    expect(origins).toEqual([`llm:${ctx.session}`, `llm:${ctx.session}`]);
+    expect(origins).toEqual([originOf(ctx), originOf(ctx)]);
   });
 
   it("rename, reorder (before / last), duplicate", async () => {
@@ -670,7 +670,7 @@ describe("host records (spec 12, bulk ops)", () => {
     // a part's elements and a new part are not copies either
     const part = makeHeader(ctx);
     const inner = listElements(getVariantElements(getVariant(doc.ydoc, partContainerId(part), "@part")!))[0]!;
-    expect(doc.elementEdit(partContainerId(part), "@part", inner.id)).toMatchObject({ kind: "add", author: `llm:${ctx.session}` });
+    expect(doc.elementEdit(partContainerId(part), "@part", inner.id)).toMatchObject({ kind: "add", author: originOf(ctx) });
   });
 
   it("a human edit before a variant copy still rejects a stale LLM op on the copy", async () => {

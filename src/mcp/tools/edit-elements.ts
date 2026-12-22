@@ -16,6 +16,7 @@ import {
   resolveTarget,
   snapshot,
   touchLlm,
+  withCall,
   type HumanEdit,
   type Target,
   type ToolContext,
@@ -130,22 +131,24 @@ export function editElements(
   const t = resolveTarget(doc, args.screen, args.variant, args.part);
   const map = getVariantElements(t.variant);
 
-  const res = applyOps(doc.ydoc, t.screenId, t.variantId, args.ops, originOf(ctx), {
-    partSize: (partId) => {
-      const part = doc.ydoc.getMap<Y.Map<unknown>>("parts").get(partId);
-      return part ? canvasSize(getVariantCanvas(part)) : undefined;
-    },
-    resolveRef: (ref) => localRef(t, ref),
-    guard: (id) => {
-      const [edit] = humanEditsSince(t, [id], args.base);
-      if (!edit) return;
-      const what = edit.current === null ? "deleted" : "changed";
-      throw new OpConflict(
-        `${edit.id} was ${what} by a human after your last read (base ${args.base}); call read_canvas again and work from the current version`,
-        edit,
-      );
-    },
-  });
+  const res = withCall(ctx, doc, "llm_edit", args.summary, () =>
+    applyOps(doc.ydoc, t.screenId, t.variantId, args.ops, originOf(ctx), {
+      partSize: (partId) => {
+        const part = doc.ydoc.getMap<Y.Map<unknown>>("parts").get(partId);
+        return part ? canvasSize(getVariantCanvas(part)) : undefined;
+      },
+      resolveRef: (ref) => localRef(t, ref),
+      guard: (id) => {
+        const [edit] = humanEditsSince(t, [id], args.base);
+        if (!edit) return;
+        const what = edit.current === null ? "deleted" : "changed";
+        throw new OpConflict(
+          `${edit.id} was ${what} by a human after your last read (base ${args.base}); call read_canvas again and work from the current version`,
+          edit,
+        );
+      },
+    }),
+  );
 
   const applied: EditResult["applied"] = [];
   const rejected: EditResult["rejected"] = [];
@@ -165,7 +168,7 @@ export function editElements(
     applied,
     rejected,
     newIds: res.addedIds.map((id) => exposeId(t, id)),
-    base: doc.seq,
+    base: doc.baseSeq,
     diagnostics: applied.length > 0 ? exposedDiagnostics(t, snapshot(t)) : [],
     ...(args.comment_id !== undefined && commentExists(doc.ydoc, args.comment_id) ? { comment_id: args.comment_id } : {}),
   };

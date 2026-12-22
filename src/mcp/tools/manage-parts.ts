@@ -10,6 +10,7 @@ import {
   resolvePartId,
   resolveTarget,
   touchLlm,
+  withCall,
   type ToolContext,
 } from "../context.js";
 
@@ -47,7 +48,12 @@ function need<T>(value: T | undefined, what: string, action: string): T {
   return value;
 }
 
-export function manageParts(
+/** One call = one timeline entry with the `summary` (copies and deletes get their bulk kind from the host). */
+export function manageParts(ctx: ToolContext, args: Parameters<typeof managePartsBody>[1]): ManagePartsResult {
+  return withCall(ctx, requireDoc(ctx), null, args.summary, () => managePartsBody(ctx, args));
+}
+
+function managePartsBody(
   ctx: ToolContext,
   args: {
     action: "create" | "rename" | "delete" | "place";
@@ -108,6 +114,6 @@ export function manageParts(
     ...(instance !== undefined ? { instance } : {}),
     ...(removed !== undefined ? { removed_instances: removed } : {}),
     parts: listParts(ydoc).map((p) => ({ id: p.id, name: p.name, size: canvasSize(p.canvas), usedBy: p.usedBy.length })),
-    base: doc.seq,
+    base: doc.baseSeq,
   };
 }

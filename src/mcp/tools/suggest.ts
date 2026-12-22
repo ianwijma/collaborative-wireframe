@@ -17,6 +17,7 @@ import {
   requireDoc,
   resolveTarget,
   touchLlm,
+  withCall,
   type Target,
   type ToolContext,
 } from "../context.js";
@@ -70,7 +71,12 @@ function partSizeOf(doc: Y.Doc, partId: string): { w: number; h: number } | unde
   return part ? canvasSize(getVariantCanvas(part)) : undefined;
 }
 
-export function suggest(
+/** One call = one entry (kind `system`, hidden in the UI timeline) with the `summary`; applying it later is `suggestion_apply` (the host sees the status change). */
+export function suggest(ctx: ToolContext, args: Parameters<typeof suggestBody>[1]): SuggestResult {
+  return withCall(ctx, requireDoc(ctx), "system", args.summary, () => suggestBody(ctx, args));
+}
+
+function suggestBody(
   ctx: ToolContext,
   args: {
     screen?: string | undefined;
@@ -122,7 +128,7 @@ export function suggest(
         if (e instanceof HumanEditedError) throw new Error(`nothing was stored; ${e.message}`);
         throw e;
       }
-      if (!r.ok) return { ok: false, base: doc.seq, diagnostics: r.diagnostics, formatted: r.formatted };
+      if (!r.ok) return { ok: false, base: doc.baseSeq, diagnostics: r.diagnostics, formatted: r.formatted };
       const scratchVariant = getVariant(scratch, t.screenId, t.variantId)!;
       if (JSON.stringify(getVariantCanvas(scratchVariant)) !== JSON.stringify(getVariantCanvas(t.variant))) {
         throw new Error("suggestions can't change the canvas size or style; use write_wf for that");

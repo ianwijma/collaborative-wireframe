@@ -36,7 +36,21 @@ import { useIsPhone, useSize } from "./hooks";
 import * as M from "./model";
 import { LayerList } from "./Layers";
 import { NamePrompt } from "./NamePrompt";
+import {
+  NO_UNDO,
+  fetchPreview,
+  postCheckpoint,
+  postMirror,
+  postRedo,
+  postRestore,
+  postUndo,
+  shortcutOf,
+  useHistory,
+  type PreviewData,
+  type PreviewTarget,
+} from "./history";
 import { readProfile, type Profile } from "./identity";
+import { ExportSheet, MirrorBanner, PreviewPane, TimelineBody } from "./Timeline";
 import { useNow, usePeers, usePresence, type Peer } from "./presence";
 import { PropertyBar } from "./PropertyBar";
 import { renderView, useRendered } from "./render";
@@ -79,7 +93,7 @@ export function App() {
   const mode: M.ViewMode = want?.mode ?? "edit";
   /** where `Back` goes after "Edit part" */
   const [partFrom, setPartFrom] = useState<{ screen: string; variant: string } | null>(null);
-  const [side, setSide] = useState<"parts" | "wf" | null>(null);
+  const [side, setSide] = useState<"parts" | "wf" | "timeline" | null>(null);
   const rendered = useRendered(view);
   const peers = usePeers(awareness);
   const presence = usePresence(awareness, profile);
@@ -104,6 +118,78 @@ export function App() {
   const [ghostId, setGhostId] = useState<string | null>(null);
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
   const seenPending = useRef(new Set<string>());
+
+  // history (M5): undo state, timeline, preview, export, mirror banner
+  const { history, error: historyError, refresh } = useHistory(session, ydoc, profile?.id);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [preview, setPreview] = useState<{ target: PreviewTarget; summary: string } | null>(null);
+  const [previewData, setPreviewData] = useState<{ key: string; data?: PreviewData; error?: boolean } | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const previewKey = preview && view ? `${JSON.stringify(preview.target)}|${view.screenId}/${view.variantId}` : null;
+  const previewFor = previewData && previewData.key === previewKey ? previewData : undefined;
+  const timelineOpen = side === "timeline";
+
+  const [mirrorConfirm, setMirrorConfirm] = useState<{ path: string; message: string } | null>(null);
+  const runHistory = (fn: (s: NonNullable<typeof session>, user: string) => Promise<unknown>) => {
+    if (!session || !profile || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    fn(session, profile.id)
+      .catch(() => {
+        // the history refresh below shows what really happened
+      })
+      .finally(() => {
+        busyRef.current = false;
+        setBusy(false);
+        refresh();
+      });
+  };
+  const doUndo = (t: "self" | "llm") => runHistory((s, u) => postUndo(s, u, t));
+  const doRedo = () => runHistory((s, u) => postRedo(s, u));
+  const doCheckpoint = () => runHistory((s, u) => postCheckpoint(s, u));
+  const doRestore = () => {
+    if (!preview || !view) return;
+    const { target } = preview;
+    const { screenId, variantId } = view;
+    runHistory((s, u) => postRestore(s, u, target, screenId, variantId));
+    setPreview(null);
+  };
+  const doMirror = (path: string, action: "import" | "ignore", force = false) =>
+    runHistory(async (s, u) => {
+      const r = await postMirror(s, u, path, action, force);
+      setMirrorConfirm(r.needsConfirm ? { path, message: r.error ?? "The file cannot be merged." } : null);
+      return r;
+    });
+
+  useEffect(() => {
+    if (!session || !preview || !view || !previewKey) return;
+    let alive = true;
+    fetchPreview(session, preview.target, view.screenId, view.variantId).then(
+      (data) => alive && setPreviewData({ key: previewKey, data }),
+      () => alive && setPreviewData({ key: previewKey, error: true }),
+    );
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.docId, session?.token, previewKey]);
+  // the preview belongs to the timeline panel
+  useEffect(() => {
+    if (!timelineOpen) setPreview(null);
+  }, [timelineOpen]);
+  // Esc leaves the preview first
+  useEffect(() => {
+    if (!preview) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !typing(e.target)) setPreview(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [preview]);
+
+  const undoRef = useRef({ undo: () => {}, redo: () => {} });
+  undoRef.current = { undo: () => doUndo("self"), redo: doRedo };
 
   // IW draws the canvas inside a margin; fit the whole art so the margin is never clipped
   const art = rendered.kind === "ok" ? rendered : undefined;
@@ -328,6 +414,12 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (typing(e.target)) return;
+      const sc = shortcutOf(e);
+      if (sc) {
+        e.preventDefault();
+        undoRef.current[sc]();
+        return;
+      }
       if (e.key === "Escape") {
         setSelectedId(null);
         if (commentModeRef.current) {
@@ -439,6 +531,20 @@ export function App() {
 
   const pct = Math.round(zoom * 100);
 
+  const previewNode = preview && (
+    <PreviewPane
+      title={preview.summary}
+      data={previewFor?.data}
+      loading={!previewFor}
+      error={previewFor?.error === true}
+      seed={view?.seed}
+      busy={busy}
+      onRestore={doRestore}
+      onClose={() => setPreview(null)}
+    />
+  );
+  const curName = view?.screenName ?? "";
+
   const threadProps = {
     threads: [...threads, ...goneThreads],
     gone,
@@ -485,8 +591,12 @@ export function App() {
               if (id === "board" || id === "variants") {
                 setMode(id);
                 if (phone) setSide(null);
+              } else if (id === "export") {
+                setExportOpen(true);
+              } else if (id === "undo") {
+                doUndo("self");
               } else {
-                setSide(id === "parts" ? "parts" : "wf");
+                setSide(id === "parts" ? "parts" : id === "timeline" ? "timeline" : "wf");
                 setThreadsOpen(false);
                 setThreadId(null);
                 if (phone && mode !== "edit") setMode("edit");
@@ -519,6 +629,12 @@ export function App() {
         peers={peers}
         phone={phone}
         hint={commentMode ? "Drag to mark an area" : undefined}
+        undo={{
+          state: history?.undo ?? NO_UNDO,
+          onUndo: () => doUndo("self"),
+          onUndoLlm: () => doUndo("llm"),
+          onRedo: doRedo,
+        }}
       />
       <div className="body">
         {!phone && (
@@ -566,6 +682,13 @@ export function App() {
         )}
         <div className="canvas-wrap">
           <ListeningBanner peers={peers} comments={data.comments} />
+          <MirrorBanner
+            changes={history?.mirrorChanged ?? []}
+            onChoose={(path, action) => doMirror(path, action)}
+            confirm={mirrorConfirm}
+            onForce={(path) => doMirror(path, "import", true)}
+            onCancel={() => setMirrorConfirm(null)}
+          />
           {view && curScreen && curScreen.variants.length >= 2 && (
             <VariantTabs
               screen={curScreen}
@@ -644,8 +767,27 @@ export function App() {
               />
             </Pane>
           )}
+          {!phone && previewNode && <div className="pane preview-pane">{previewNode}</div>}
           </div>
         </div>
+        {side === "timeline" && (
+          <Pane kind="side" phone={phone} title="Timeline" label="Timeline" onClose={() => setSide(null)}>
+            <TimelineBody
+              history={history}
+              error={historyError}
+              now={Date.now()}
+              active={preview?.target ?? null}
+              onPick={(target, summary) =>
+                setPreview((p) => (p && JSON.stringify(p.target) === JSON.stringify(target) ? null : { target, summary }))
+              }
+              onCheckpoint={doCheckpoint}
+              onUndoLlm={() => doUndo("llm")}
+              onRedo={doRedo}
+              busy={busy}
+              {...(phone && previewNode ? { preview: previewNode } : {})}
+            />
+          </Pane>
+        )}
         {side === "parts" && ydoc && view && (
           <Pane kind="side" phone={phone} title="Parts" label="Parts" onClose={() => setSide(null)}>
             <PartsPanel doc={ydoc} origin={origin} parts={view.parts} currentPartId={view.partId} onOpen={openPart} />
@@ -711,6 +853,16 @@ export function App() {
         </>
       )}
       {showEditSheet && selected && actions && <EditSheet el={selected} actions={actions} />}
+      {exportOpen && session && view && !view.partId && (
+        <ExportSheet
+          session={session}
+          screen={view.screenId}
+          variant={view.variantId}
+          name={curName}
+          phone={phone}
+          onClose={() => setExportOpen(false)}
+        />
+      )}
       {!profile && <NamePrompt onDone={setProfile} />}
     </div>
   );

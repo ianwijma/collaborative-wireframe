@@ -12,7 +12,7 @@ import { readCanvas } from "../src/mcp/tools/read-canvas.js";
 import { setStatus } from "../src/mcp/tools/set-status.js";
 import { writeWf } from "../src/mcp/tools/write-wf.js";
 import { MAX_HUMAN_DELETES } from "../src/server/host.js";
-import type { ToolContext } from "../src/mcp/context.js";
+import { originOf, type ToolContext } from "../src/mcp/context.js";
 import { getVariant, getVariantElements, listElements, plainToElement, type YElement } from "../src/model/doc.js";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -152,7 +152,7 @@ describe("edit_elements", () => {
     expect(first.applied).toHaveLength(3);
     expect(first.rejected).toEqual([]);
     expect(first.base).toBe(1);
-    expect(origins).toEqual([`llm:${ctx.session}`]);
+    expect(origins).toEqual([originOf(ctx)]);
     const [a, b, c] = first.newIds as [string, string, string];
 
     const second = editElements(ctx, {
@@ -448,7 +448,7 @@ describe("write_wf (D53)", () => {
     const origins: unknown[] = [];
     ctx.host.get("default")!.ydoc.on("afterTransaction", (tr) => origins.push(tr.origin));
     writeWf(ctx, { screen, base: 0, summary: "draw", text: TEXT });
-    expect(origins).toEqual([`llm:${ctx.session}`]);
+    expect(origins).toEqual([originOf(ctx)]);
   });
 });
 
@@ -478,7 +478,7 @@ describe("element edits (spec 6a rule 2)", () => {
     const doc = ctx.host.get("default")!;
     const res = editElements(ctx, { screen, base: 0, summary: "one", ops: [add("btn", 20, 20, 100, 40, "A")] });
     const id = res.newIds[0]!.split("/")[2]!;
-    expect(doc.elementEdit(screen, "main", id)).toEqual({ seq: 1, author: `llm:${ctx.session}`, kind: "add" });
+    expect(doc.elementEdit(screen, "main", id)).toEqual({ seq: 1, author: originOf(ctx), kind: "add" });
     expect(doc.elementEdits.get(`${screen}/main/${id}`)).toBeDefined();
 
     humanEdit(ctx, screen, id, (m) => m.set("x", 30));
@@ -791,7 +791,9 @@ describe("over MCP (in-memory transport)", () => {
 
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(tools).toEqual([
+      "checkpoint",
       "edit_elements",
+      "export",
       "get_context",
       "list_comments",
       "list_element_types",
@@ -802,9 +804,12 @@ describe("over MCP (in-memory transport)", () => {
       "open_canvas",
       "read_canvas",
       "reply_comment",
+      "restore",
       "set_comment_status",
       "set_status",
       "suggest",
+      "timeline",
+      "undo",
       "wait_for_comments",
       "write_wf",
     ]);
