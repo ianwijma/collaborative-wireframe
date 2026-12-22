@@ -45,7 +45,8 @@ import { newId } from "../model/ids.js";
 import { applyOps, diffToOps, type EditOp } from "../model/ops.js";
 import { startAutoCheckpoints } from "../history/engine.js";
 import { createApi } from "./api.js";
-import { startHttp, type RunningHttp } from "./http.js";
+import { startHttp, type RpcRoutes, type RunningHttp } from "./http.js";
+import { Share } from "./share.js";
 import { DEFAULT_PORT } from "./port.js";
 import { Recorder, type RecordInput } from "./recorder.js";
 import { SyncDoc } from "./sync.js";
@@ -1379,17 +1380,42 @@ export interface DocHostOptions {
   mirrorDebounceMs?: number;
   /** `fs.watch` the mirror dir (default true) */
   mirrorWatch?: boolean;
+  /** `/rpc` + `/ctl` routes for followers (D19); set by the process role */
+  rpc?: RpcRoutes;
+  /** wait this long for the previous host to free the port before taking another (handover successor) */
+  retryPortMs?: number;
+  /** this host took over from a host that handed over (D61: the share starts off) */
+  cameFromHandover?: boolean;
 }
+
+/** Why the host is going away: the share module stops its Funnel in both cases. */
+export type ShutdownReason = "handover" | "exit";
 
 /** Holds a Y.Doc per document and, once started, the HTTP/WS server (spec 2, M1 skeleton). */
 export class DocHost {
   private readonly docs = new Map<string, HostedDoc>();
+  private readonly shutdownHooks: Array<(reason: ShutdownReason) => void | Promise<void>> = [];
   private http: RunningHttp | undefined;
   private starting: Promise<RunningHttp> | undefined;
   private ownStore: Store | undefined;
 
+  /** the temporary public link (D56, D59, D61) */
+  readonly share: Share;
+
   constructor(private readonly opts: DocHostOptions = {}) {
     if (opts.store) opts.store.onClose(() => this.flush());
+    this.share = new Share({
+      target: {
+        has: (name) => this.docs.has(name) || this.loadStored(name),
+        sync: (name) => this.docs.get(name)?.sync,
+      },
+      ...(opts.webRoot !== undefined ? { webRoot: opts.webRoot } : {}),
+      ...(opts.cameFromHandover ? { cameFromHandover: true } : {}),
+    });
+    // D61: the public link never outlives this host, and never moves to the next one
+    this.onShutdown(async (reason) => {
+      await this.share.stop(reason === "handover" ? "handover" : "user");
+    });
   }
 
   /** The store of this host (a `:memory:` one is made on first use). */
@@ -1480,17 +1506,51 @@ export class DocHost {
     return hosted;
   }
 
-  /** Starts HTTP + WS on first use. */
+  private loadStored(name: string): boolean {
+    try {
+      if (!isValidDocName(name) || !this.store.getDoc(name)) return false;
+      this.ensureDoc(name);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** true when this host took over from a host that handed over (so the share starts `off`, D61) */
+  get cameFromHandover(): boolean {
+    return this.opts.cameFromHandover === true;
+  }
+
+  /** Registers a hook that runs before a graceful host exit or handover (the share stops its Funnel here). */
+  onShutdown(fn: (reason: ShutdownReason) => void | Promise<void>): void {
+    this.shutdownHooks.push(fn);
+  }
+
+  /** Runs the shutdown hooks one after the other; a failing hook does not stop the next. */
+  async runShutdownHooks(reason: ShutdownReason): Promise<void> {
+    for (const fn of this.shutdownHooks) {
+      try {
+        await fn(reason);
+      } catch {
+        // the host is going away anyway
+      }
+    }
+  }
+
+  /** Starts HTTP + WS (at host start, or on first use when there is no role). */
   ensureServer(): Promise<RunningHttp> {
     if (this.http) return Promise.resolve(this.http);
     this.starting ??= startHttp({
+      ...(this.opts.rpc ? { rpc: this.opts.rpc } : {}),
+      ...(this.opts.retryPortMs !== undefined ? { retryPortMs: this.opts.retryPortMs } : {}),
       port: this.opts.port ?? DEFAULT_PORT,
       ...(this.opts.webRoot !== undefined ? { webRoot: this.opts.webRoot } : {}),
       ...(this.opts.bindHost !== undefined ? { bindHost: this.opts.bindHost } : {}),
       ...(this.opts.token !== undefined ? { token: this.opts.token } : {}),
       api: createApi(this),
       target: {
-        has: (docId) => this.docs.has(docId),
+        // a doc that is in the store but not loaded yet (a tab reconnecting to a new host after a handover) is loaded now
+        has: (docId) => this.docs.has(docId) || this.loadStored(docId),
         connect: (ws: WebSocket, req: IncomingMessage, docId: string) => this.docs.get(docId)?.sync.connect(ws, userOf(req)),
       },
     }).then(
@@ -1531,6 +1591,7 @@ export class DocHost {
   }
 
   async close(): Promise<void> {
+    await this.share.stop("user");
     const http = this.http ?? (await this.starting?.catch(() => undefined));
     this.http = undefined;
     this.starting = undefined;

@@ -631,10 +631,10 @@ test("7: phone: menu Timeline and Undo my last change work by touch; the sheet h
     await menuBtn(page).click();
     const menu = page.getByRole("menu", { name: "Menu" });
     await expect(menu).toBeVisible();
-    for (const name of ["All screens", "Variants", "Parts", "View .wf", "Timeline", "Undo my last change", "Export"]) {
+    for (const name of ["All screens", "Variants", "Parts", "View .wf", "Timeline", "Undo my last change", "Export", "Share public link"]) {
       await expect(menu.getByRole("menuitem", { name, exact: true })).toBeEnabled();
     }
-    await expect(menu.getByRole("menuitem")).toHaveCount(7);
+    await expect(menu.getByRole("menuitem")).toHaveCount(8);
     bad.push(...(await small(menu, "menu")));
     await page.screenshot({ path: `${SHOTS}/m5-phone-menu.png` });
     await page.keyboard.press("Escape");

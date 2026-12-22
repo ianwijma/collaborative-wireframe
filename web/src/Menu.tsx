@@ -1,12 +1,10 @@
 import { useEffect, useState } from "react";
 
-export type MenuItemId = "board" | "variants" | "parts" | "wf" | "timeline" | "export" | "undo";
+export type MenuItemId = "board" | "variants" | "parts" | "wf" | "timeline" | "export" | "undo" | "share" | "phone";
 
 interface Item {
-  id: MenuItemId | "share";
+  id: MenuItemId;
   label: string;
-  /** shown but not usable yet */
-  soon?: string;
 }
 
 /** Wireframes 05 (desktop) and m4-menu (phone): the single menu (D89, M5: Timeline, Undo, Export are live). */
@@ -19,8 +17,8 @@ export function menuItems(phone: boolean): Item[] {
     { id: "timeline", label: "Timeline" },
   ];
   return phone
-    ? [...live, { id: "undo", label: "Undo my last change" }, { id: "export", label: "Export" }]
-    : [...live, { id: "export", label: "Export" }, { id: "share", label: "Share public link", soon: "Coming in M6" }];
+    ? [...live, { id: "undo", label: "Undo my last change" }, { id: "export", label: "Export" }, { id: "share", label: "Share public link" }]
+    : [...live, { id: "export", label: "Export" }, { id: "phone", label: "Open on phone" }, { id: "share", label: "Share public link" }];
 }
 
 export function MenuButton({ phone, onPick }: { phone: boolean; onPick: (id: MenuItemId) => void }) {
@@ -57,11 +55,9 @@ export function MenuButton({ phone, onPick }: { phone: boolean; onPick: (id: Men
                 type="button"
                 role="menuitem"
                 className="menu-item"
-                disabled={it.soon !== undefined}
-                title={it.soon}
                 onClick={() => {
                   setOpen(false);
-                  if (!it.soon) onPick(it.id as MenuItemId);
+                  onPick(it.id);
                 }}
               >
                 {it.label}

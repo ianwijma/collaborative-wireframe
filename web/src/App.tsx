@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   addReply,
   applySuggestion,
@@ -18,6 +18,7 @@ import { Board } from "./Board";
 import { artMargin, Canvas } from "./Canvas";
 import { MenuButton, type MenuItemId } from "./Menu";
 import { Pane } from "./Pane";
+import { OpenOnPhoneCard, ShareCard } from "./ShareCard";
 import { PartsPanel } from "./Parts";
 import { Switcher } from "./Switcher";
 import { VariantTabs } from "./VariantTabs";
@@ -31,7 +32,7 @@ import { ghostView } from "./ghost";
 import { SuggestionCard, ThreadsPanel, type SuggestionActions } from "./Threads";
 import type { EditActions } from "./EditControls";
 import { fitScale } from "./fit";
-import { elementRect, stepZoom, visibleCentre } from "./geometry";
+import { boardOriginFor, clampZoom, elementRect, midpoint, scrollToOrigin, stepZoom, toCanvas, visibleCentre, type Point } from "./geometry";
 import { useIsPhone, useSize } from "./hooks";
 import * as M from "./model";
 import { LayerList } from "./Layers";
@@ -126,6 +127,7 @@ export function App() {
   const [preview, setPreview] = useState<{ target: PreviewTarget; summary: string } | null>(null);
   const [previewData, setPreviewData] = useState<{ key: string; data?: PreviewData; error?: boolean } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [shareCard, setShareCard] = useState<"share" | "phone" | null>(null);
   const previewKey = preview && view ? `${JSON.stringify(preview.target)}|${view.screenId}/${view.variantId}` : null;
   const previewFor = previewData && previewData.key === previewKey ? previewData : undefined;
   const timelineOpen = side === "timeline";
@@ -196,6 +198,45 @@ export function App() {
   const margin = art && view ? artMargin(art, view.size) : { x: 0, y: 0 };
   const fit = view ? fitScale(area, art ? { w: art.width, h: art.height } : view.size, PAD) : 0;
   const zoom = zoomMode === "fit" ? fit : zoomMode;
+
+  // zoom and pan (D30): pan is the scroll offset of the canvas area. A zoom change keeps canvas point `anchor` under
+  // client point `at` (finger midpoint for a pinch, viewport centre for the buttons); applied after the new size is laid out.
+  const anchorRef = useRef<{ anchor: Point; at: Point } | null>(null);
+  const [anchorTick, setAnchorTick] = useState(0);
+  const zoomAt = (next: number, anchor: Point, at: Point) => {
+    anchorRef.current = { anchor, at };
+    setZoomMode(clampZoom(next));
+    setAnchorTick((n) => n + 1);
+  };
+  const onPinch = (t: { zoom: number; anchor: Point; at: Point }) => zoomAt(t.zoom, t.anchor, t.at);
+  const zoomStep = (dir: 1 | -1) => {
+    const a = areaRef.current?.getBoundingClientRect();
+    const b = boardRef.current?.getBoundingClientRect();
+    if (!a || !b || zoom <= 0) return;
+    const at = midpoint({ x: a.left, y: a.top }, { x: a.right, y: a.bottom });
+    zoomAt(stepZoom(zoom, dir), toCanvas(at, b, zoom), at);
+  };
+  const fitView = () => {
+    anchorRef.current = null;
+    setZoomMode("fit");
+    const s = areaRef.current;
+    if (s) {
+      s.scrollLeft = 0;
+      s.scrollTop = 0;
+    }
+  };
+  useLayoutEffect(() => {
+    const t = anchorRef.current;
+    const scroller = areaRef.current;
+    const board = boardRef.current;
+    anchorRef.current = null;
+    if (!t || !scroller || !board) return;
+    const r = board.getBoundingClientRect();
+    const next = scrollToOrigin({ x: scroller.scrollLeft, y: scroller.scrollTop }, r, boardOriginFor(t.anchor, t.at, zoom));
+    scroller.scrollLeft = next.x;
+    scroller.scrollTop = next.y;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [anchorTick]);
 
   const selected = view?.elements.find((e) => e.id === selectedId);
 
@@ -492,6 +533,7 @@ export function App() {
         commentMode={commentMode}
         commentLocked={draft !== null}
         onRegion={setDraft}
+        onPinch={onPinch}
         onTapEmpty={(pt) => {
           const id = commentAt(shownThreads, pt);
           if (id) pickThread(id);
@@ -593,6 +635,8 @@ export function App() {
                 if (phone) setSide(null);
               } else if (id === "export") {
                 setExportOpen(true);
+              } else if (id === "share" || id === "phone") {
+                setShareCard(id);
               } else if (id === "undo") {
                 doUndo("self");
               } else {
@@ -698,7 +742,7 @@ export function App() {
             />
           )}
           <div className="canvas-area">
-          <main className="canvas" ref={areaRef}>
+          <main className="canvas" ref={areaRef} data-testid="canvas-scroller">
             <div className="stage" style={{ padding: `${PAD + margin.y * zoom}px ${PAD + margin.x * zoom}px` }}>
               {body}
             </div>
@@ -713,13 +757,13 @@ export function App() {
           )}
           {view && zoom > 0 && (
             <div className="zoom" role="group" aria-label="Zoom">
-              <button type="button" aria-label="Zoom out" onClick={() => setZoomMode(stepZoom(zoom, -1))}>
+              <button type="button" aria-label="Zoom out" onClick={() => zoomStep(-1)}>
                 -
               </button>
-              <button type="button" className="pct" title="Fit to view" aria-label="Fit to view" onClick={() => setZoomMode("fit")}>
+              <button type="button" className="pct" title="Fit to view" aria-label="Fit to view" onClick={fitView}>
                 {pct}%
               </button>
-              <button type="button" aria-label="Zoom in" onClick={() => setZoomMode(stepZoom(zoom, 1))}>
+              <button type="button" aria-label="Zoom in" onClick={() => zoomStep(1)}>
                 +
               </button>
               <button
@@ -863,6 +907,8 @@ export function App() {
           onClose={() => setExportOpen(false)}
         />
       )}
+      {shareCard === "share" && session && <ShareCard session={session} phone={phone} onClose={() => setShareCard(null)} />}
+      {shareCard === "phone" && session && <OpenOnPhoneCard session={session} phone={phone} onClose={() => setShareCard(null)} />}
       {!profile && <NamePrompt onDone={setProfile} />}
     </div>
   );

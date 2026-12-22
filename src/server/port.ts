@@ -33,7 +33,23 @@ function tryListen(server: Server, host: string, port: number): Promise<number> 
  * Listen on `preferred`, or on the next free port when it is taken (D60).
  * `preferred` 0 asks the OS for any free port. Returns the port actually used.
  */
-export async function listenOnFreePort(server: Server, host: string, preferred: number, maxTries = 100): Promise<number> {
+export async function listenOnFreePort(
+  server: Server,
+  host: string,
+  preferred: number,
+  maxTries = 100,
+  retryPreferredMs = 0,
+): Promise<number> {
+  // a handover successor waits for the old host to let go of its port (OQ-101) before it takes another one
+  const until = Date.now() + retryPreferredMs;
+  while (retryPreferredMs > 0 && preferred !== 0) {
+    try {
+      return await tryListen(server, host, preferred);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE" || Date.now() >= until) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
   let port = preferred;
   for (let i = 0; i < maxTries; i++) {
     try {

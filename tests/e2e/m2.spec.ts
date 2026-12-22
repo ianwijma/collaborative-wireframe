@@ -665,18 +665,20 @@ test("R2: a second finger does not leave 'is moving' stuck", async ({ browser },
     const send = (type: string, pts: Array<{ x: number; y: number; id: number }>) =>
       cdp.send("Input.dispatchTouchEvent", { type, touchPoints: pts });
     const f1 = (dx: number, dy: number) => ({ x: c.x + dx, y: c.y + dy, id: 1 });
-    const f2 = { x: c.x - 4, y: c.y + 120, id: 2 };
+    // the second finger lands on the canvas: above the phone edit sheet, below the desktop property bar
+    const f2 = { x: c.x - 4, y: s.phone ? c.y - 60 : c.y + 120, id: 2 };
     await send("touchStart", [f1(0, 0)]);
     for (let i = 1; i <= 6; i++) await send("touchMove", [f1(i * 5, i * 5)]);
     const moving = s.bob.locator(".peer-box.moving .tag", { hasText: "Ana is moving this" });
     await expect(moving).toBeVisible();
-    // the second finger lands and moves; the first finger's gesture goes on
+    // M6 (D30): the second finger cancels the one-finger gesture (no write) and starts a pinch
     await send("touchStart", [f1(30, 30), f2]);
     await send("touchMove", [f1(35, 35), { ...f2, x: f2.x + 20 }]);
-    await expect(moving).toBeVisible();
+    await expect(moving).toHaveCount(0);
     // both fingers lift
     await send("touchEnd", []);
     await expect(moving).toHaveCount(0);
+    expect((await elements(s))[0]!.rect.x).toBe(el.rect.x);
     await expect.poll(async () => (await s.call("get_context")).online.find((u: Json) => u.name === "Ana").dragging).toBeNull();
     // and the next drag works
     const ptr = await pointer(s, s.ana);

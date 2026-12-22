@@ -154,17 +154,15 @@ describe("urls", () => {
 });
 
 describe("menu items (D89, M5)", () => {
-  it("desktop: Timeline and Export live, Share still disabled", () => {
+  it("desktop: Timeline, Export, Open on phone and Share live (M6)", () => {
     const items = menuItems(false);
-    expect(items.map((i) => i.id)).toEqual(["board", "variants", "parts", "wf", "timeline", "export", "share"]);
-    expect(items.filter((i) => i.soon).map((i) => i.id)).toEqual(["share"]);
+    expect(items.map((i) => i.id)).toEqual(["board", "variants", "parts", "wf", "timeline", "export", "phone", "share"]);
   });
 
-  it("phone: Timeline and Undo my last change live", () => {
+  it("phone: Timeline and Undo my last change live, Share last (M6)", () => {
     const items = menuItems(true);
     expect(items.find((i) => i.id === "undo")?.label).toBe("Undo my last change");
-    expect(items.find((i) => i.id === "timeline")?.soon).toBeUndefined();
-    expect(items.some((i) => i.soon)).toBe(false);
-    expect(items.some((i) => i.id === "share")).toBe(false);
+    expect(items.map((i) => i.id).at(-1)).toBe("share");
+    expect(items.some((i) => i.id === "phone")).toBe(false);
   });
 });

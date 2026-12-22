@@ -9,14 +9,17 @@ export type SyncStatus = "connecting" | "synced" | "offline";
 export interface Session {
   docId: string;
   token: string;
+  /** `view=1`: the public share link, read-only (D56) */
+  view?: boolean;
 }
 
-/** `?doc=<docId>&token=<token>` from the page URL. */
+/** `?doc=<docId>&token=<token>[&view=1]` from the page URL. */
 export function readSession(search: string = location.search): Session | undefined {
   const p = new URLSearchParams(search);
   const docId = p.get("doc");
   const token = p.get("token");
-  return docId && token ? { docId, token } : undefined;
+  if (!docId || !token) return undefined;
+  return p.get("view") === "1" ? { docId, token, view: true } : { docId, token };
 }
 
 /** One Y.Doc synced over `/sync`, plus the connection status for the chip. */
@@ -35,7 +38,8 @@ export function useSync(session: Session | undefined): {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const provider = new WebsocketProvider(`${proto}//${location.host}/sync`, session.docId, doc, {
       // the server books this socket's edits to this user (M5 history)
-      params: { token: session.token, user: getUserId() },
+      // a viewer has no identity: it reads only
+      params: session.view ? { token: session.token } : { token: session.token, user: getUserId() },
     });
     let connected = false;
     const update = () => {

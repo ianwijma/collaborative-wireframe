@@ -10,6 +10,16 @@ export const openCanvasShape = {
   doc: z.string().optional().describe(`Document name (letters, digits, . _ -). Default "${DEFAULT_DOC}".`),
 };
 
+/** `http://host:port/` of a canvas URL: no query, so no token. */
+export function withoutToken(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.protocol}//${u.host}/`;
+  } catch {
+    return url.split("?")[0] ?? "";
+  }
+}
+
 export async function openCanvas(
   ctx: ToolContext,
   args: { doc?: string | undefined },
@@ -24,8 +34,9 @@ export async function openCanvas(
   touchLlm(t);
   if (!ctx.urlsLogged) {
     ctx.urlsLogged = true;
-    ctx.log?.(`cw: canvas at ${url}`);
-    for (const u of lanUrls) ctx.log?.(`cw: on your network: ${u}`);
+    // stderr ends up in logs: no token in these lines (the tool result carries the full URL)
+    ctx.log?.(`cw: canvas at ${withoutToken(url)}`);
+    for (const u of lanUrls) ctx.log?.(`cw: on your network: ${withoutToken(u)}`);
   }
   // a tab is already connected: do not open a second one
   if (doc.clients === 0) await openBrowser(url);

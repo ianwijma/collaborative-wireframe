@@ -799,9 +799,17 @@ test("8: menu, board, variants, parts and .wf work from the menu; touch targets 
     await menuBtn(page).click();
     const menu = page.getByRole("menu", { name: "Menu" });
     await expect(menu).toBeVisible();
-    // M5 (D89): Timeline, Export (and on the phone Undo my last change) are live; only Share waits for M6
-    const live = ["All screens", "Variants", "Parts", "View .wf", "Timeline", "Export", ...(s.phone ? ["Undo my last change"] : [])];
-    const soon = s.phone ? [] : ["Share public link"];
+    // M5 (D89): Timeline, Export (and on the phone Undo my last change) are live; M6: Share public link, and on the desktop Open on phone
+    const live = [
+      "All screens",
+      "Variants",
+      "Parts",
+      "View .wf",
+      "Timeline",
+      "Export",
+      ...(s.phone ? ["Undo my last change", "Share public link"] : ["Open on phone", "Share public link"]),
+    ];
+    const soon: string[] = [];
     for (const name of live) await expect(menu.getByRole("menuitem", { name, exact: true })).toBeEnabled();
     for (const name of soon) await expect(menu.getByRole("menuitem", { name, exact: true })).toBeDisabled();
     await expect(menu.getByRole("menuitem")).toHaveCount(live.length + soon.length);

@@ -21,4 +21,7 @@ for (const kind of ["svg", "png"]) {
 }
 rmSync(join(out, "fonts"), { recursive: true, force: true });
 cpSync(join(web, "fonts"), join(out, "fonts"), { recursive: true });
+// the Funnel guard is plain JS (tsc does not emit it): it sits next to the compiled share code
+mkdirSync(join(root, "dist/server"), { recursive: true });
+cpSync(join(root, "src/server/funnel-guard.mjs"), join(root, "dist/server/funnel-guard.mjs"));
 console.log("copy-iw: dist/iw ready");

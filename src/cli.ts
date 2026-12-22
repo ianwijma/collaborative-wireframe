@@ -27,7 +27,8 @@ function main(argv: string[]): void {
     process.stderr.write(`cw: ${String(e instanceof Error ? e.message : e)}\n`);
     process.exit(2);
   }
-  runStdio({ port }).catch((e) => {
+  const portExplicit = portFlag !== undefined || (process.env.CW_PORT !== undefined && process.env.CW_PORT !== "");
+  runStdio({ port, portExplicit }).catch((e) => {
     process.stderr.write(`cw: ${String(e instanceof Error ? (e.stack ?? e.message) : e)}\n`);
     process.exit(1);
   });
